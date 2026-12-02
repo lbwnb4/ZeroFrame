@@ -53,7 +53,61 @@ func relayCertificate(keyPath string) (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private}, nil
 }
 
-func forward(ctx context.Context, conn *quic.Conn, relay string) error {
+// tokenBucketReader enforces a smooth per-session bandwidth cap (bytes/sec).
+type tokenBucketReader struct {
+	r          io.Reader
+	bytesPerNs float64
+	burst      float64
+	tokens     float64
+	last       time.Time
+}
+
+func newRateLimitedReader(r io.Reader, mbps int) io.Reader {
+	if mbps <= 0 {
+		return r
+	}
+	bps := float64(mbps) * 1000000.0 / 8.0 // Mbps -> bytes/sec
+	burst := bps * 0.25                    // 250ms burst buffer for keyframes
+	if burst < 64*1024 {
+		burst = 64 * 1024
+	}
+	return &tokenBucketReader{
+		r:          r,
+		bytesPerNs: bps / 1e9,
+		burst:      burst,
+		tokens:     burst,
+		last:       time.Now(),
+	}
+}
+
+func (tb *tokenBucketReader) Read(p []byte) (int, error) {
+	n, err := tb.r.Read(p)
+	if n > 0 {
+		now := time.Now()
+		elapsed := float64(now.Sub(tb.last).Nanoseconds())
+		if elapsed > 0 {
+			tb.tokens += elapsed * tb.bytesPerNs
+			if tb.tokens > tb.burst {
+				tb.tokens = tb.burst
+			}
+			tb.last = now
+		}
+		tb.tokens -= float64(n)
+		if tb.tokens < 0 {
+			waitNs := -tb.tokens / tb.bytesPerNs
+			time.Sleep(time.Duration(waitNs))
+			tb.last = time.Now()
+			tb.tokens = 0
+		}
+	}
+	return n, err
+}
+
+func forward(ctx context.Context, conn *quic.Conn, relay string, maxMbps ...int) error {
+	limitMbps := 0
+	if len(maxMbps) > 0 {
+		limitMbps = maxMbps[0]
+	}
 	defer conn.CloseWithError(0, "")
 	setup, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -86,11 +140,11 @@ func forward(ctx context.Context, conn *quic.Conn, relay string) error {
 	}
 	finished := make(chan error, 2)
 	go func() {
-		_, err := io.Copy(upstream, s)
+		_, err := io.Copy(upstream, newRateLimitedReader(s, limitMbps))
 		finished <- err
 	}()
 	go func() {
-		_, err := io.Copy(s, upstream)
+		_, err := io.Copy(s, newRateLimitedReader(upstream, limitMbps))
 		finished <- err
 	}()
 	return <-finished
@@ -100,6 +154,7 @@ func main() {
 	listen := flag.String("listen", "0.0.0.0:21117", "UDP listen address")
 	keyPath := flag.String("key", "id_ed25519", "existing rendezvous Ed25519 signing key")
 	upstream := flag.String("upstream", "", "existing relay on a non-loopback address of this server")
+	maxMbps := flag.Int("max-mbps", 10, "per-session relay bandwidth cap in Mbps (0 = unlimited)")
 	flag.Parse()
 	if !localRelayAddress(*upstream) {
 		log.Fatal("upstream must be the relay on a local, non-loopback address")
@@ -145,7 +200,7 @@ func main() {
 		case slots <- struct{}{}:
 			go func() {
 				defer func() { <-slots }()
-				_ = forward(ctx, conn, *upstream)
+				_ = forward(ctx, conn, *upstream, *maxMbps)
 			}()
 		default:
 			_ = conn.CloseWithError(1, "relay busy")

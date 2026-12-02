@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -20,6 +20,52 @@ class DirectoryLoginResult {
   final String token;
   final String error;
   final List<Peer> devices;
+}
+
+class RelayAcquireResult {
+  const RelayAcquireResult({
+    required this.reachable,
+    this.granted = false,
+    this.queued = false,
+    this.leaseId = '',
+    this.ticketId = '',
+    this.position = 0,
+    this.ahead = 0,
+    this.queueLength = 0,
+    this.activeCount = 0,
+    this.maxConcurrent = 15,
+    this.maxMbps = 10,
+    this.idleTimeoutSec = 1800,
+    this.estWaitSec = 30,
+    this.isVip = false,
+  });
+
+  final bool reachable;
+  final bool granted;
+  final bool queued;
+  final String leaseId;
+  final String ticketId;
+  final int position;
+  final int ahead;
+  final int queueLength;
+  final int activeCount;
+  final int maxConcurrent;
+  final int maxMbps;
+  final int idleTimeoutSec;
+  final int estWaitSec;
+  final bool isVip;
+}
+
+class RelayHeartbeatResult {
+  const RelayHeartbeatResult({
+    required this.revoked,
+    this.reason = '',
+    this.message = '',
+  });
+
+  final bool revoked;
+  final String reason;
+  final String message;
 }
 
 class RemotePlayDirectoryClient {
@@ -200,15 +246,17 @@ class RemotePlayDirectoryClient {
     return out;
   }
 
-  static Future<DirectoryLoginResult> login({
+  static Future<DirectoryLoginResult> _authRequest({
+    required String path,
     required String account,
     required String password,
     required String deviceId,
+    required String fallbackError,
   }) async {
     for (final base in _candidateUrls()) {
       try {
         final resp = await _postJson(
-          '$base/api/rp/login',
+          '$base$path',
           {
             'account': account.trim(),
             'password': password.trim(),
@@ -217,8 +265,13 @@ class RemotePlayDirectoryClient {
             'platform': currentPlatformLabel(),
           },
         );
-        if (resp.statusCode == 404) continue;
-        final body = jsonDecode(resp.body);
+        dynamic body;
+        try {
+          body = jsonDecode(resp.body);
+        } catch (_) {}
+        if (resp.statusCode == 404 && (body is! Map || body['error'] == null)) {
+          continue;
+        }
         if (resp.statusCode == 200 && body is Map && body['ok'] == true) {
           _activeBaseUrl = base;
           return DirectoryLoginResult(
@@ -233,12 +286,38 @@ class RemotePlayDirectoryClient {
         return DirectoryLoginResult(
           ok: false,
           reachable: true,
-          error: err.isEmpty ? '登录失败（HTTP ${resp.statusCode}）' : err,
+          error: err.isEmpty ? '$fallbackError（HTTP ${resp.statusCode}）' : err,
         );
       } catch (_) {}
     }
     return const DirectoryLoginResult(ok: false, reachable: false);
   }
+
+  static Future<DirectoryLoginResult> register({
+    required String account,
+    required String password,
+    required String deviceId,
+  }) =>
+      _authRequest(
+        path: '/api/rp/register',
+        account: account,
+        password: password,
+        deviceId: deviceId,
+        fallbackError: '注册失败',
+      );
+
+  static Future<DirectoryLoginResult> login({
+    required String account,
+    required String password,
+    required String deviceId,
+  }) =>
+      _authRequest(
+        path: '/api/rp/login',
+        account: account,
+        password: password,
+        deviceId: deviceId,
+        fallbackError: '登录失败',
+      );
 
   static Future<List<Peer>?> heartbeat({
     required String token,
@@ -359,6 +438,101 @@ class RemotePlayDirectoryClient {
         },
         bearerToken: trimmedToken,
         timeout: const Duration(seconds: 3),
+      );
+    } catch (_) {}
+  }
+
+  static Future<RelayAcquireResult> acquireRelaySlot({
+    String token = '',
+    String ticketId = '',
+    required String controllerId,
+    required String controlledId,
+  }) async {
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _postJson(
+          '$base/api/rp/relay/acquire',
+          {
+            'ticket_id': ticketId.trim(),
+            'controller_id': controllerId.trim(),
+            'controlled_id': controlledId.trim(),
+            'hostname': currentHostname(),
+            'platform': currentPlatformLabel(),
+          },
+          bearerToken: token.trim().isEmpty ? null : token.trim(),
+          timeout: const Duration(seconds: 4),
+        );
+        if (resp.statusCode != 200) continue;
+        final body = jsonDecode(resp.body);
+        if (body is! Map || body['ok'] != true) continue;
+        _activeBaseUrl = base;
+        final status = (body['status'] ?? '').toString();
+        return RelayAcquireResult(
+          reachable: true,
+          granted: status == 'granted',
+          queued: status == 'queued',
+          leaseId: (body['lease_id'] ?? '').toString(),
+          ticketId: (body['ticket_id'] ?? '').toString(),
+          position: (body['position'] as num?)?.toInt() ?? 0,
+          ahead: (body['ahead'] as num?)?.toInt() ?? 0,
+          queueLength: (body['queue_length'] as num?)?.toInt() ?? 0,
+          activeCount: (body['active_count'] as num?)?.toInt() ?? 0,
+          maxConcurrent: (body['max_concurrent'] as num?)?.toInt() ?? 15,
+          maxMbps: (body['max_mbps'] as num?)?.toInt() ?? 10,
+          idleTimeoutSec: (body['idle_timeout_sec'] as num?)?.toInt() ?? 1800,
+          estWaitSec: (body['est_wait_sec'] as num?)?.toInt() ?? 30,
+          isVip: body['is_vip'] == true,
+        );
+      } catch (_) {}
+    }
+    return const RelayAcquireResult(reachable: false);
+  }
+
+  static Future<RelayHeartbeatResult?> heartbeatRelaySlot({
+    required String leaseId,
+    required int idleSec,
+    required bool active,
+  }) async {
+    if (leaseId.trim().isEmpty) return null;
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _postJson(
+          '$base/api/rp/relay/heartbeat',
+          {
+            'lease_id': leaseId.trim(),
+            'idle_sec': idleSec,
+            'active': active,
+          },
+          timeout: const Duration(seconds: 4),
+        );
+        if (resp.statusCode != 200) continue;
+        final body = jsonDecode(resp.body);
+        if (body is Map && body['ok'] == true) {
+          _activeBaseUrl = base;
+          return RelayHeartbeatResult(
+            revoked: body['revoked'] == true,
+            reason: (body['reason'] ?? '').toString(),
+            message: (body['message'] ?? '').toString(),
+          );
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Future<void> releaseRelaySlot({
+    String leaseId = '',
+    String ticketId = '',
+  }) async {
+    if (leaseId.trim().isEmpty && ticketId.trim().isEmpty) return;
+    try {
+      await _postJson(
+        '$_activeBaseUrl/api/rp/relay/release',
+        {
+          'lease_id': leaseId.trim(),
+          'ticket_id': ticketId.trim(),
+        },
+        timeout: const Duration(seconds: 2),
       );
     } catch (_) {}
   }

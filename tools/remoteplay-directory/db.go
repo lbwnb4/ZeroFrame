@@ -43,6 +43,21 @@ func (p *PGStore) Close() {
 	}
 }
 
+func (p *PGStore) UserExists(username string) (bool, error) {
+	if p == nil {
+		return false, nil
+	}
+	username = normalizeAccount(username)
+	if username == "" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var exists bool
+	err := p.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE LOWER(username) = $1)`, username).Scan(&exists)
+	return exists, err
+}
+
 func (p *PGStore) EnsureUser(username, passwordHash, nickname string) (int64, error) {
 	if p == nil {
 		return 0, nil
@@ -61,8 +76,7 @@ func (p *PGStore) EnsureUser(username, passwordHash, nickname string) (int64, er
 		INSERT INTO users (username, password_hash, nickname)
 		VALUES ($1, $2, $3)
 		ON CONFLICT (username) DO UPDATE
-		SET password_hash = EXCLUDED.password_hash,
-		    nickname = EXCLUDED.nickname
+		SET nickname = EXCLUDED.nickname
 		RETURNING user_id
 	`, username, passwordHash, nickname).Scan(&userID)
 	return userID, err

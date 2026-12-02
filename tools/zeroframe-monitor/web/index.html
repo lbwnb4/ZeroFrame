@@ -1,0 +1,1326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>零帧远控 · 端口管控与运营数据中心</title>
+  <style>
+    :root {
+      --bg: #060a13;
+      --panel: rgba(15, 23, 42, 0.82);
+      --panel2: rgba(20, 30, 52, 0.92);
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --blue: #3b82f6;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      background-image:
+        radial-gradient(ellipse 60% 35% at 20% 0%, rgba(56, 189, 248, 0.12), transparent 60%),
+        radial-gradient(ellipse 50% 35% at 85% 5%, rgba(167, 139, 250, 0.10), transparent 60%);
+    }
+    .hidden { display: none !important; }
+
+    /* Login overlay */
+    .login-wrap {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+    }
+    .login-box {
+      width: 100%;
+      max-width: 390px;
+      background: var(--panel2);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 32px 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    .login-box h1 { font-size: 21px; margin-bottom: 6px; }
+    .login-box p { font-size: 13.5px; color: var(--muted); margin-bottom: 22px; }
+    .input {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(6, 10, 19, 0.85);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+    }
+    .input:focus { border-color: var(--cyan); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .btn-primary { background: linear-gradient(135deg, #38bdf8, #3b82f6); color: #04101f; }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-ghost { background: rgba(255,255,255,0.04); border-color: var(--border); color: var(--text); }
+    .btn-ghost:hover { border-color: var(--cyan); }
+    .btn-danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.4); color: #fca5a5; }
+    .btn-danger:hover { background: rgba(248, 113, 113, 0.26); }
+    .btn-success { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.4); color: #6ee7b7; }
+    .btn-success:hover { background: rgba(52, 211, 153, 0.26); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+    .err-txt { color: var(--red); font-size: 12.5px; margin-top: 10px; min-height: 18px; }
+
+    /* Topbar */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(6, 10, 19, 0.85);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 0 22px;
+      height: 62px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16.5px; }
+    .live-dot {
+      width: 9px; height: 9px; border-radius: 50%;
+      background: var(--green); box-shadow: 0 0 10px var(--green);
+    }
+    .top-actions { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+
+    .wrap {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 22px 48px;
+    }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .tab {
+      padding: 8px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.6);
+      color: var(--muted);
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab.active {
+      color: #04101f;
+      background: linear-gradient(135deg, #38bdf8, #60a5fa);
+      border-color: transparent;
+    }
+
+    /* KPI cards */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px 16px 14px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .kpi-val { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 6px; }
+    .c-cyan { color: var(--cyan); }
+    .c-green { color: var(--green); }
+    .c-amber { color: var(--amber); }
+    .c-purple { color: var(--purple); }
+    .c-red { color: var(--red); }
+
+    /* Grid layouts */
+    .grid-2 { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; margin-bottom: 18px; }
+    .grid-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 18px; }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px 20px;
+      margin-bottom: 18px;
+    }
+    .grid-2 .card, .grid-eq .card { margin-bottom: 0; }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .card-head h2 { font-size: 15.5px; font-weight: 700; }
+    .card-head .sub { font-size: 12px; color: var(--muted); }
+
+    canvas { width: 100%; display: block; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 10px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.12); white-space: nowrap; }
+    th { font-size: 12px; color: var(--muted); font-weight: 600; background: rgba(15, 23, 42, 0.5); }
+    tr:hover td { background: rgba(56, 189, 248, 0.04); }
+
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    }
+    .pill-green { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.35); }
+    .pill-red { background: rgba(248, 113, 113, 0.14); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.35); }
+    .pill-cyan { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
+    .pill-amber { background: rgba(251, 191, 36, 0.14); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.35); }
+    .pill-slate { background: rgba(148, 163, 184, 0.12); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.25); }
+
+    /* Rate limit control bar */
+    .ctrl-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 12px 14px; border-radius: 12px;
+      background: rgba(6, 10, 19, 0.55); border: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .bar-track { height: 8px; border-radius: 99px; background: rgba(148,163,184,0.14); overflow: hidden; margin-top: 6px; }
+    .bar-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #38bdf8, #3b82f6); }
+
+    .svc-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+    .svc-item {
+      background: rgba(6, 10, 19, 0.55); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .svc-item .name { font-size: 13px; font-weight: 600; }
+
+    .toast {
+      position: fixed; bottom: 22px; right: 22px; z-index: 90;
+      background: rgba(15, 23, 42, 0.96); border: 1px solid var(--cyan);
+      color: #e0f2fe; padding: 10px 16px; border-radius: 10px; font-size: 13px;
+      opacity: 0; pointer-events: none; transition: opacity 0.2s;
+    }
+    .toast.show { opacity: 1; }
+
+    @media (max-width: 1180px) {
+      .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .svc-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-2, .grid-eq { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .svc-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Login View -->
+  <div id="loginView" class="login-wrap">
+    <form id="loginForm" class="login-box">
+      <h1>零帧远控 · 端口管控中心</h1>
+      <p>请输入管理员密码以查看实时流量、用户设备数据及端口防火墙控制面板。</p>
+      <input id="pwInput" class="input" type="password" placeholder="管理员密码" autocomplete="current-password" required>
+      <div id="loginErr" class="err-txt"></div>
+      <button class="btn btn-primary" style="width:100%; margin-top: 8px;" type="submit">登录后台</button>
+    </form>
+  </div>
+
+  <!-- Main Dashboard -->
+  <div id="appView" class="hidden">
+    <header>
+      <div class="topbar">
+        <div class="brand">
+          <span class="live-dot"></span>
+          <span>零帧远控 · 端口管控与数据中心</span>
+          <span id="ifaceBadge" class="pill pill-cyan">eth0</span>
+        </div>
+        <div class="top-actions">
+          <span id="serverTime">--</span>
+          <a class="btn btn-ghost btn-sm" href="/" target="_blank">下载官网</a>
+          <button class="btn btn-ghost btn-sm" id="refreshBtn">立即刷新</button>
+          <button class="btn btn-danger btn-sm" id="logoutBtn">退出</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="wrap">
+      <!-- KPI Cards -->
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">注册用户 / 绑定设备</div>
+          <div class="kpi-val c-cyan" id="kpiUsers">- / -</div>
+          <div class="kpi-sub" id="kpiOnline">当前在线：- 台</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">实时总吞吐速率</div>
+          <div class="kpi-val c-green" id="kpiLiveRate">-</div>
+          <div class="kpi-sub" id="kpiLiveSplit">入站 - · 出站 -</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">今日总流量（端口汇总）</div>
+          <div class="kpi-val c-amber" id="kpiTodayTraffic">-</div>
+          <div class="kpi-sub" id="kpiTotalTraffic">历史累计：-</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">远控会话次数</div>
+          <div class="kpi-val c-purple" id="kpiSessions">-</div>
+          <div class="kpi-sub" id="kpiP2PRatio">今日 - 次 · P2P 占比 -</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">安装包官网下载量</div>
+          <div class="kpi-val" id="kpiDownloads">-</div>
+          <div class="kpi-sub" id="kpiDlDetail">Win - · Android -</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">中继限速 / 封禁 IP</div>
+          <div class="kpi-val" id="kpiLimit">不限速</div>
+          <div class="kpi-sub" id="kpiConnsBan">活跃连接 - · 封禁 -</div>
+        </div>
+      </div>
+
+      <!-- Tabs -->
+      <div class="tabs">
+        <button class="tab active" data-tab="ports">端口管控与流量监控</button>
+        <button class="tab" data-tab="github">GitHub 仓库监控</button>
+        <button class="tab" data-tab="users">用户与设备数据</button>
+        <button class="tab" data-tab="sessions">远控会话与审计日志</button>
+        <button class="tab" data-tab="security">实时连接与 IP 封禁</button>
+      </div>
+
+      <!-- TAB 1: Ports & Traffic -->
+      <div id="tab-ports">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>实时端口吞吐速率趋势（5 秒采样）</h2>
+              <span class="sub">蓝色：出站 TX（发往客户端） · 绿色：入站 RX</span>
+            </div>
+            <canvas id="rateChart" height="220"></canvas>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>远控通路占比 &amp; 平台分布</h2>
+              <span class="sub">来源：PostgreSQL zeroframe_db</span>
+            </div>
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: center;">
+              <canvas id="connChart" height="200"></canvas>
+              <div id="connLegend" style="font-size: 13px; line-height: 2;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>中继并发排队管控（默认 15 台 · 单路 10 Mbps · 30 分钟无操作自动让位）</h2>
+            <span id="rqSummaryPill" class="pill pill-cyan">占用 0 / 15 · 排队 0 人</span>
+          </div>
+          <div class="ctrl-bar">
+            <label style="font-size:12.5px; color:var(--muted);">最大并发数</label>
+            <input id="rqMaxConn" class="input" type="number" min="1" max="500" value="15" style="width:78px; padding:6px 8px;">
+            <label style="font-size:12.5px; color:var(--muted);">单路限速(Mbps)</label>
+            <input id="rqMaxMbps" class="input" type="number" min="1" max="200" value="10" style="width:78px; padding:6px 8px;">
+            <label style="font-size:12.5px; color:var(--muted);">闲置释放(分钟)</label>
+            <input id="rqIdleMin" class="input" type="number" min="1" max="240" value="30" style="width:78px; padding:6px 8px;">
+            <label style="font-size:12.5px; color:var(--muted);">VIP免排队账号</label>
+            <input id="rqVipInput" class="input" placeholder="如 123,admin (逗号分隔)" style="width:190px; padding:6px 10px;">
+            <button class="btn btn-primary btn-sm" id="saveRqBtn">保存排队策略</button>
+          </div>
+          <div class="grid-eq" style="margin-bottom:0;">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>中继会话 (主控 → 被控)</th>
+                    <th>账号</th>
+                    <th>闲置时长</th>
+                    <th>限速</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="rqActiveTbody"></tbody>
+              </table>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>排位</th>
+                    <th>等待设备 (主控 → 被控)</th>
+                    <th>账号</th>
+                    <th>已等待</th>
+                  </tr>
+                </thead>
+                <tbody id="rqQueueTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>中继带宽限速与端口开关管控（安全隔离，不影响 SSH/网站）</h2>
+            <span class="sub">仅作用于 ZeroFrame 业务端口 21114~21117</span>
+          </div>
+
+          <div class="ctrl-bar">
+            <strong style="font-size:13.5px;">21117 中继出站限速：</strong>
+            <button class="btn btn-ghost btn-sm rl-btn" data-mbps="0">不限速</button>
+            <button class="btn btn-ghost btn-sm rl-btn" data-mbps="5">5 Mbps</button>
+            <button class="btn btn-ghost btn-sm rl-btn" data-mbps="10">10 Mbps</button>
+            <button class="btn btn-ghost btn-sm rl-btn" data-mbps="20">20 Mbps</button>
+            <button class="btn btn-ghost btn-sm rl-btn" data-mbps="50">50 Mbps</button>
+            <input id="customMbps" class="input" type="number" min="0" max="1000" placeholder="自定义 Mbps" style="width:130px; padding:6px 10px;">
+            <button class="btn btn-primary btn-sm" id="applyMbpsBtn">应用限速</button>
+            <span id="curLimitTag" class="pill pill-green">当前：不限速</span>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>端口 / 协议</th>
+                  <th>所属功能</th>
+                  <th>实时入站 / 出站</th>
+                  <th>今日流量</th>
+                  <th>累计总流量</th>
+                  <th>活跃连接</th>
+                  <th>当前状态</th>
+                  <th>管控操作</th>
+                </tr>
+              </thead>
+              <tbody id="portsTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>ZeroFrame 核心服务运行状态</h2>
+            <span class="sub">支持一键安全重启对应服务</span>
+          </div>
+          <div class="svc-grid" id="svcGrid"></div>
+        </div>
+      </div>
+
+      <!-- TAB 2: GitHub Monitor -->
+      <div id="tab-github" class="hidden">
+        <div class="kpi-grid" style="grid-template-columns: repeat(5, minmax(0, 1fr));">
+          <div class="kpi">
+            <div class="kpi-label">GitHub 星标 (Stars)</div>
+            <div class="kpi-val c-amber" id="ghStars">-</div>
+            <div class="kpi-sub" id="ghForkWatch">Fork - · Watch - · Issue -</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">来查看项目（14 天浏览）</div>
+            <div class="kpi-val c-cyan" id="ghViews">-</div>
+            <div class="kpi-sub" id="ghViewsUniq">独立访客：- 人</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Release 安装包总下载</div>
+            <div class="kpi-val c-green" id="ghRelDl">-</div>
+            <div class="kpi-sub" id="ghRelCount">共 - 个发布版本</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">源码克隆下载（14 天 Clones）</div>
+            <div class="kpi-val c-purple" id="ghClones">-</div>
+            <div class="kpi-sub" id="ghClonesUniq">独立克隆：- 人</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">仓库同步状态</div>
+            <div class="kpi-val" style="font-size:15px; margin-top:4px;" id="ghSyncTime">-</div>
+            <div class="kpi-sub" style="display:flex; gap:8px; align-items:center; margin-top:8px;">
+              <button class="btn btn-primary btn-sm" id="ghRefreshBtn">立即同步</button>
+              <a id="ghRepoLink" class="btn btn-ghost btn-sm" href="https://github.com/lbwnb4/ZeroFrame" target="_blank">打开仓库</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>GitHub 访问量与源码克隆每日趋势（保留近 30 天历史）</h2>
+            <span class="sub">蓝色：每日查看项目次数 (Views) · 紫色：每日源码克隆次数 (Clones)</span>
+          </div>
+          <canvas id="ghTrafficChart" height="220"></canvas>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>GitHub Release 各版本安装包下载明细</h2>
+            <span class="sub">按版本号与文件分别统计真实下载次数</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>版本号</th>
+                  <th>安装包文件名</th>
+                  <th>文件大小</th>
+                  <th>GitHub 下载次数</th>
+                  <th>发布时间</th>
+                </tr>
+              </thead>
+              <tbody id="ghReleasesTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-eq">
+          <div class="card">
+            <div class="card-head">
+              <h2>访客来源渠道排行（14 天 Referrers）</h2>
+              <span class="sub">查看大家是从哪里找到你项目的</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>来源站点 / 渠道</th>
+                    <th>访问次数</th>
+                    <th>独立访客</th>
+                  </tr>
+                </thead>
+                <tbody id="ghReferrersTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>最近点星用户（Stargazers）</h2>
+              <span class="sub">最新 30 位给项目点 Star 的用户</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>GitHub 用户名</th>
+                    <th>点星时间</th>
+                    <th>主页</th>
+                  </tr>
+                </thead>
+                <tbody id="ghStarsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Users & Devices -->
+      <div id="tab-users" class="hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2>注册账号列表</h2>
+            <span class="sub" id="usersCountSub">--</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>用户 ID</th>
+                  <th>账号名</th>
+                  <th>昵称</th>
+                  <th>绑定设备数</th>
+                  <th>当前在线</th>
+                  <th>参与远控次数</th>
+                  <th>注册时间</th>
+                </tr>
+              </thead>
+              <tbody id="usersTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>已绑定设备明细（含画质与授权策略）</h2>
+            <input id="devSearch" class="input" placeholder="搜索设备 ID / 账号 / 主机名..." style="width:240px; padding:6px 12px;">
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>8 位设备 ID</th>
+                  <th>所属账号</th>
+                  <th>设备名称</th>
+                  <th>系统平台</th>
+                  <th>在线状态</th>
+                  <th>鉴权模式</th>
+                  <th>目标帧率</th>
+                  <th>默认编码</th>
+                </tr>
+              </thead>
+              <tbody id="devicesTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Sessions & Logs -->
+      <div id="tab-sessions" class="hidden">
+        <div class="grid-eq">
+          <div class="card">
+            <div class="card-head">
+              <h2>最近远控会话记录（最新 80 条）</h2>
+              <span class="sub">记录主控 → 被控与实际传输通路</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>主控端 ID</th>
+                    <th>被控端 ID</th>
+                    <th>连接通路</th>
+                    <th>开始时间</th>
+                  </tr>
+                </thead>
+                <tbody id="sessionsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>操作与安全审计日志（最新 100 条）</h2>
+              <span class="sub">登录 / 注册 / 上线 / 离线 / 配置变更</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>设备 ID</th>
+                    <th>事件</th>
+                    <th>详情描述</th>
+                  </tr>
+                </thead>
+                <tbody id="logsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 4: Live Connections & IP Ban -->
+      <div id="tab-security" class="hidden">
+        <div class="grid-eq">
+          <div class="card">
+            <div class="card-head">
+              <h2>当前实时连接客户端（21114~21119）</h2>
+              <span class="sub">可对异常蹭流量 IP 一键封禁（仅拦截远控端口）</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>客户端 IP</th>
+                    <th>目标端口</th>
+                    <th>协议</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="connsTbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>已封禁 IP 黑名单</h2>
+              <span class="sub">拦截规则仅作用于 ZeroFrame 端口</span>
+            </div>
+            <div class="ctrl-bar">
+              <input id="banIpInput" class="input" placeholder="输入 IPv4 地址" style="width:160px; padding:6px 10px;">
+              <input id="banReasonInput" class="input" placeholder="备注原因（可选）" style="flex:1; min-width:130px; padding:6px 10px;">
+              <button class="btn btn-danger btn-sm" id="manualBanBtn">封禁 IP</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>IP 地址</th>
+                    <th>封禁原因</th>
+                    <th>封禁时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="bannedTbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const API_BASE = window.location.pathname.replace(/\/$/, '') + '/api';
+    let lastData = null;
+    let pollTimer = null;
+
+    function fmtBytes(b) {
+      b = Number(b || 0);
+      if (b < 1024) return b + ' B';
+      if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+      if (b < 1024 * 1024 * 1024) return (b / (1024 * 1024)).toFixed(2) + ' MB';
+      return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    }
+    function fmtRate(bps) {
+      bps = Number(bps || 0);
+      if (bps < 1024) return bps + ' B/s';
+      if (bps < 1024 * 1024) return (bps / 1024).toFixed(1) + ' KB/s';
+      return (bps / (1024 * 1024)).toFixed(2) + ' MB/s';
+    }
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove('show'), 2500);
+    }
+
+    async function api(path, body) {
+      const opts = { credentials: 'same-origin', headers: {} };
+      if (body !== undefined) {
+        opts.method = 'POST';
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(API_BASE + path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 && path !== '/login') {
+        showLogin();
+        throw new Error('unauthorized');
+      }
+      if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+      return data;
+    }
+
+    function showLogin() {
+      clearInterval(pollTimer);
+      document.getElementById('appView').classList.add('hidden');
+      document.getElementById('loginView').classList.remove('hidden');
+    }
+    function showApp() {
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('appView').classList.remove('hidden');
+      loadOverview();
+      clearInterval(pollTimer);
+      pollTimer = setInterval(loadOverview, 5000);
+    }
+
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById('loginErr');
+      errEl.textContent = '';
+      try {
+        await api('/login', { password: document.getElementById('pwInput').value });
+        document.getElementById('pwInput').value = '';
+        showApp();
+      } catch (err) {
+        errEl.textContent = err.message;
+      }
+    });
+
+    document.getElementById('logoutBtn').addEventListener('click', async () => {
+      await api('/logout', {}).catch(() => {});
+      showLogin();
+    });
+    document.getElementById('refreshBtn').addEventListener('click', () => loadOverview(true));
+    document.getElementById('ghRefreshBtn').addEventListener('click', async () => {
+      const btn = document.getElementById('ghRefreshBtn');
+      btn.disabled = true;
+      btn.textContent = '同步中...';
+      try {
+        const res = await api('/github/refresh', {});
+        if (res.github && lastData) {
+          lastData.github = res.github;
+          renderGitHub(res.github);
+        }
+        toast(res.ok ? 'GitHub 数据已同步' : ('同步部分异常：' + (res.error || '')));
+      } catch (e) {
+        toast('同步失败：' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '立即同步';
+      }
+    });
+
+    // Tabs
+    document.querySelectorAll('.tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const target = btn.getAttribute('data-tab');
+        ['ports', 'github', 'users', 'sessions', 'security'].forEach(id => {
+          document.getElementById('tab-' + id).classList.toggle('hidden', id !== target);
+        });
+        if (target === 'ports' && lastData) drawCharts(lastData);
+        if (target === 'github' && lastData) drawGitHubChart(lastData.github || {});
+      });
+    });
+
+    // Rate limit buttons
+    document.querySelectorAll('.rl-btn').forEach(btn => {
+      btn.addEventListener('click', () => applyRateLimit(Number(btn.getAttribute('data-mbps'))));
+    });
+    document.getElementById('applyMbpsBtn').addEventListener('click', () => {
+      const v = Number(document.getElementById('customMbps').value);
+      if (isNaN(v) || v < 0 || v > 1000) return toast('请输入 0~1000 之间的数字');
+      applyRateLimit(Math.round(v));
+    });
+    let rqFormDirty = false;
+    ['rqMaxConn', 'rqMaxMbps', 'rqIdleMin', 'rqVipInput'].forEach(id => {
+      document.getElementById(id).addEventListener('input', () => { rqFormDirty = true; });
+    });
+    document.getElementById('saveRqBtn').addEventListener('click', async () => {
+      const max_concurrent = Number(document.getElementById('rqMaxConn').value);
+      const max_mbps_per_session = Number(document.getElementById('rqMaxMbps').value);
+      const idle_timeout_min = Number(document.getElementById('rqIdleMin').value);
+      const vipRaw = document.getElementById('rqVipInput').value.trim();
+      const vip_accounts = vipRaw ? vipRaw.split(/[,，\s]+/).filter(Boolean) : [];
+      try {
+        await api('/relay/config', { max_concurrent, max_mbps_per_session, idle_timeout_min, vip_accounts });
+        rqFormDirty = false;
+        toast('中继排队策略已保存生效');
+        loadOverview();
+      } catch (e) { toast('保存失败：' + e.message); }
+    });
+    window.kickRelayLease = async (leaseId) => {
+      if (!confirm('确定立即释放该中继席位并让给下一位排队用户吗？')) return;
+      try {
+        await api('/relay/kick', { lease_id: leaseId });
+        toast('已释放中继席位');
+        loadOverview();
+      } catch (e) { toast('操作失败：' + e.message); }
+    };
+    async function applyRateLimit(mbps) {
+      try {
+        await api('/ratelimit', { mbps });
+        toast(mbps === 0 ? '已取消 21117 中继带宽限制' : `已设置 21117 中继出站限速为 ${mbps} Mbps`);
+        loadOverview();
+      } catch (e) { toast('限速失败：' + e.message); }
+    }
+
+    document.getElementById('manualBanBtn').addEventListener('click', async () => {
+      const ip = document.getElementById('banIpInput').value.trim();
+      const reason = document.getElementById('banReasonInput').value.trim();
+      if (!ip) return toast('请输入 IPv4 地址');
+      try {
+        await api('/ip', { ip, reason, action: 'ban' });
+        document.getElementById('banIpInput').value = '';
+        document.getElementById('banReasonInput').value = '';
+        toast('已封禁 IP：' + ip);
+        loadOverview();
+      } catch (e) { toast('封禁失败：' + e.message); }
+    });
+
+    document.getElementById('devSearch').addEventListener('input', () => {
+      if (lastData) renderDevices(lastData.db.devices || []);
+    });
+
+    window.togglePort = async (portKey, block) => {
+      const action = block ? '拦截' : '放行';
+      if (block && !confirm(`确定要拦截端口 ${portKey} 吗？拦截期间该端口的远控业务将暂停。`)) return;
+      try {
+        await api('/port/toggle', { port_key: portKey, block });
+        toast(`端口 ${portKey} 已${action}`);
+        loadOverview();
+      } catch (e) { toast('操作失败：' + e.message); }
+    };
+
+    window.banIP = async (ip) => {
+      if (!confirm(`确定封禁 ${ip} 访问 ZeroFrame 远控端口吗？`)) return;
+      try {
+        await api('/ip', { ip, reason: '实时连接手动封禁', action: 'ban' });
+        toast('已封禁 ' + ip);
+        loadOverview();
+      } catch (e) { toast('封禁失败：' + e.message); }
+    };
+
+    window.unbanIP = async (ip) => {
+      try {
+        await api('/ip', { ip, action: 'unban' });
+        toast('已解封 ' + ip);
+        loadOverview();
+      } catch (e) { toast('解封失败：' + e.message); }
+    };
+
+    window.restartSvc = async (id, name) => {
+      if (!confirm(`确定重启服务「${name}」吗？`)) return;
+      try {
+        await api('/service/restart', { id });
+        toast('已重启 ' + name);
+        setTimeout(loadOverview, 1200);
+      } catch (e) { toast('重启失败：' + e.message); }
+    };
+
+    async function loadOverview(manual) {
+      try {
+        const data = await api('/overview');
+        lastData = data;
+        renderAll(data);
+        if (manual) toast('数据已刷新');
+      } catch (e) {
+        if (e.message !== 'unauthorized') console.error(e);
+      }
+    }
+
+    function renderAll(data) {
+      const t = data.traffic;
+      const db = data.db;
+
+      document.getElementById('serverTime').textContent = '更新时间 ' + data.server_time;
+      document.getElementById('ifaceBadge').textContent = '网卡 ' + t.interface;
+
+      // KPIs
+      document.getElementById('kpiUsers').textContent = `${db.total_users} / ${db.total_devices}`;
+      document.getElementById('kpiOnline').textContent = `当前在线：${db.online_devices} 台`;
+
+      const liveTotal = (t.live_rx_bps || 0) + (t.live_tx_bps || 0);
+      document.getElementById('kpiLiveRate').textContent = fmtRate(liveTotal);
+      document.getElementById('kpiLiveSplit').textContent = `入站 ${fmtRate(t.live_rx_bps)} · 出站 ${fmtRate(t.live_tx_bps)}`;
+
+      const todayTotal = (t.today_rx_bytes || 0) + (t.today_tx_bytes || 0);
+      const allTotal = (t.total_rx_bytes || 0) + (t.total_tx_bytes || 0);
+      document.getElementById('kpiTodayTraffic').textContent = fmtBytes(todayTotal);
+      document.getElementById('kpiTotalTraffic').textContent = `历史累计：${fmtBytes(allTotal)}`;
+
+      const p2pCnt = (db.conn_type_counts && db.conn_type_counts.P2P_UDP) || 0;
+      const p2pPct = db.total_sessions > 0 ? Math.round((p2pCnt / db.total_sessions) * 100) : 0;
+      document.getElementById('kpiSessions').textContent = db.total_sessions;
+      document.getElementById('kpiP2PRatio').textContent = `今日 ${db.today_sessions} 次 · P2P 直连 ${p2pPct}%`;
+
+      const dl = t.downloads || {};
+      const gh = data.github || {};
+      const totalAllDl = (dl.total_count || 0) + (gh.release_downloads_total || 0);
+      document.getElementById('kpiDownloads').textContent = totalAllDl + ' 次';
+      document.getElementById('kpiDlDetail').textContent = `官网 ${dl.total_count||0} · GitHub ${gh.release_downloads_total||0} · ★ ${gh.stars||0}`;
+
+      const limitTxt = t.relay_rate_limit_mbps > 0 ? `${t.relay_rate_limit_mbps} Mbps` : '不限速';
+      document.getElementById('kpiLimit').textContent = limitTxt;
+      document.getElementById('kpiConnsBan').textContent = `活跃连接 ${(t.active_conns||[]).length} · 封禁 ${(t.banned_ips||[]).length}`;
+
+      const curLimitTag = document.getElementById('curLimitTag');
+      curLimitTag.textContent = '当前：' + limitTxt;
+      curLimitTag.className = 'pill ' + (t.relay_rate_limit_mbps > 0 ? 'pill-amber' : 'pill-green');
+
+      // Ports table
+      const maxPortTotal = Math.max(1, ...(t.ports || []).map(p => (p.rx_bytes || 0) + (p.tx_bytes || 0)));
+      document.getElementById('portsTbody').innerHTML = (t.ports || []).map(p => {
+        const tot = (p.rx_bytes || 0) + (p.tx_bytes || 0);
+        const tod = (p.today_rx || 0) + (p.today_tx || 0);
+        const pct = Math.min(100, Math.round((tot / maxPortTotal) * 100));
+        return `<tr>
+          <td><strong>${esc(p.key)}</strong></td>
+          <td>${esc(p.name)}</td>
+          <td><span class="c-green">↓ ${fmtRate(p.rx_rate_bps)}</span> &nbsp; <span class="c-cyan">↑ ${fmtRate(p.tx_rate_bps)}</span></td>
+          <td>${fmtBytes(tod)}</td>
+          <td style="min-width:140px;">${fmtBytes(tot)}<div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></td>
+          <td>${p.active_conns}</td>
+          <td>${p.blocked ? '<span class="pill pill-red">已拦截</span>' : '<span class="pill pill-green">已放行</span>'}</td>
+          <td>${p.blocked
+            ? `<button class="btn btn-success btn-sm" onclick="togglePort('${esc(p.key)}', false)">恢复放行</button>`
+            : `<button class="btn btn-danger btn-sm" onclick="togglePort('${esc(p.key)}', true)">拦截端口</button>`
+          }</td>
+        </tr>`;
+      }).join('');
+
+      // Services
+      document.getElementById('svcGrid').innerHTML = (t.services || []).map(s => `
+        <div class="svc-item">
+          <div class="name">${esc(s.name)}</div>
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+            <span class="pill ${s.active ? 'pill-green' : 'pill-red'}">${s.active ? '运行中' : esc(s.status || '异常')}</span>
+            <button class="btn btn-ghost btn-sm" onclick="restartSvc('${esc(s.id)}', '${esc(s.name)}')">重启</button>
+          </div>
+        </div>
+      `).join('');
+
+      // Users
+      document.getElementById('usersCountSub').textContent = `共 ${(db.users || []).length} 个注册账号`;
+      document.getElementById('usersTbody').innerHTML = (db.users || []).map(u => `
+        <tr>
+          <td>#${u.user_id}</td>
+          <td><strong>${esc(u.username)}</strong></td>
+          <td>${esc(u.nickname)}</td>
+          <td>${u.device_count}</td>
+          <td>${u.online_count > 0 ? `<span class="pill pill-green">${u.online_count} 在线</span>` : '<span class="pill pill-slate">0</span>'}</td>
+          <td>${u.session_count}</td>
+          <td>${esc(u.created_at)}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="7" style="color:var(--muted);text-align:center;">暂无用户数据</td></tr>';
+
+      renderDevices(db.devices || []);
+
+      // Sessions
+      document.getElementById('sessionsTbody').innerHTML = (db.recent_sessions || []).map(s => {
+        const cls = s.conn_type === 'P2P_UDP' ? 'pill-green' : (s.conn_type === 'RELAY_UDP' ? 'pill-cyan' : 'pill-amber');
+        return `<tr>
+          <td>#${s.session_id}</td>
+          <td>${esc(s.controller_id)}</td>
+          <td>${esc(s.controlled_id)}</td>
+          <td><span class="pill ${cls}">${esc(s.conn_type)}</span></td>
+          <td>${esc(s.started_at)}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无会话记录</td></tr>';
+
+      // Logs
+      document.getElementById('logsTbody').innerHTML = (db.recent_logs || []).map(l => `
+        <tr>
+          <td><strong>${esc(l.username || '-')}</strong></td>
+          <td>${esc(l.device_id)}</td>
+          <td><span class="pill pill-cyan">${esc(l.event_type)}</span></td>
+          <td style="white-space:normal; max-width:340px;">${esc(l.event_detail)}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="color:var(--muted);text-align:center;">暂无审计日志</td></tr>';
+
+      // Active Conns
+      document.getElementById('connsTbody').innerHTML = (t.active_conns || []).map(c => `
+        <tr>
+          <td><strong>${esc(c.remote_ip)}</strong>:${esc(c.remote_port)}</td>
+          <td>${c.local_port}</td>
+          <td><span class="pill pill-slate">${esc(c.proto.toUpperCase())}</span></td>
+          <td>${esc(c.state)}</td>
+          <td><button class="btn btn-danger btn-sm" onclick="banIP('${esc(c.remote_ip)}')">封禁</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="5" style="color:var(--muted);text-align:center;">当前无活跃外网连接</td></tr>';
+
+      // Banned IPs
+      document.getElementById('bannedTbody').innerHTML = (t.banned_ips || []).map(b => `
+        <tr>
+          <td><strong>${esc(b.ip)}</strong></td>
+          <td>${esc(b.reason)}</td>
+          <td>${esc(b.banned_at)}</td>
+          <td><button class="btn btn-success btn-sm" onclick="unbanIP('${esc(b.ip)}')">解封</button></td>
+        </tr>
+      `).join('') || '<tr><td colspan="4" style="color:var(--muted);text-align:center;">当前无封禁 IP</td></tr>';
+
+      drawCharts(data);
+      renderGitHub(data.github || {});
+      renderRelayQueue(data.relay_queue || {});
+    }
+
+    function renderRelayQueue(rq) {
+      const cfg = rq.config || {};
+      const activeCnt = rq.active_count || 0;
+      const maxConc = rq.max_concurrent || cfg.max_concurrent || 15;
+      const qLen = rq.queue_length || 0;
+      const pill = document.getElementById('rqSummaryPill');
+      pill.textContent = `占用 ${activeCnt} / ${maxConc} · 排队 ${qLen} 人`;
+      pill.className = 'pill ' + (activeCnt >= maxConc ? 'pill-amber' : 'pill-cyan');
+
+      if (!rqFormDirty && cfg.max_concurrent) {
+        document.getElementById('rqMaxConn').value = cfg.max_concurrent;
+        document.getElementById('rqMaxMbps').value = cfg.max_mbps_per_session || 10;
+        document.getElementById('rqIdleMin').value = Math.round((cfg.idle_timeout_sec || 1800) / 60);
+        document.getElementById('rqVipInput').value = (cfg.vip_accounts || []).join(', ');
+      }
+
+      const now = rq.now || Math.floor(Date.now() / 1000);
+      document.getElementById('rqActiveTbody').innerHTML = (rq.active_leases || []).map(l => {
+        const idleMin = Math.floor((l.idle_sec || 0) / 60);
+        const idleS = (l.idle_sec || 0) % 60;
+        return `<tr>
+          <td><strong>${esc(l.controller_id)}</strong> → ${esc(l.controlled_id)} ${l.is_vip ? '<span class="pill pill-amber">VIP</span>' : ''}</td>
+          <td>${esc(l.account || '游客')}</td>
+          <td>${idleMin}分${idleS}秒</td>
+          <td>${l.max_mbps || 10} Mbps</td>
+          <td><button class="btn btn-danger btn-sm" onclick="kickRelayLease('${esc(l.lease_id)}')">释放名额</button></td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="5" style="color:var(--muted);text-align:center;">当前无活跃中继占坑会话（直连会话不占名额）</td></tr>';
+
+      document.getElementById('rqQueueTbody').innerHTML = (rq.queue || []).map((q, idx) => {
+        const waited = Math.max(0, now - (q.enqueued_at || now));
+        return `<tr>
+          <td><span class="pill pill-amber">#${idx + 1}</span></td>
+          <td><strong>${esc(q.controller_id)}</strong> → ${esc(q.controlled_id)}</td>
+          <td>${esc(q.account || '游客')}</td>
+          <td>${Math.floor(waited / 60)}分${waited % 60}秒</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="4" style="color:var(--muted);text-align:center;">当前无人排队</td></tr>';
+    }
+
+    function renderGitHub(gh) {
+      document.getElementById('ghStars').textContent = gh.stars ?? 0;
+      document.getElementById('ghForkWatch').textContent = `Fork ${gh.forks ?? 0} · Watch ${gh.watchers ?? 0} · Issue ${gh.open_issues ?? 0}`;
+      document.getElementById('ghViews').textContent = `${gh.views_14d ?? 0} 次`;
+      document.getElementById('ghViewsUniq').textContent = `独立访客：${gh.views_uniques_14d ?? 0} 人`;
+      document.getElementById('ghRelDl').textContent = `${gh.release_downloads_total ?? 0} 次`;
+      document.getElementById('ghRelCount').textContent = `共 ${(gh.releases || []).length} 个发布版本`;
+      document.getElementById('ghClones').textContent = `${gh.clones_14d ?? 0} 次`;
+      document.getElementById('ghClonesUniq').textContent = `独立克隆：${gh.clones_uniques_14d ?? 0} 人`;
+      document.getElementById('ghSyncTime').textContent = gh.last_sync_at || '等待首次同步';
+      if (gh.repo_url) document.getElementById('ghRepoLink').href = gh.repo_url;
+
+      const relRows = [];
+      (gh.releases || []).forEach(rel => {
+        (rel.assets || []).forEach(a => {
+          relRows.push(`<tr>
+            <td><span class="pill pill-cyan">${esc(rel.tag_name)}</span></td>
+            <td><strong>${esc(a.name)}</strong></td>
+            <td>${fmtBytes(a.size)}</td>
+            <td><strong class="c-green">${a.download_count}</strong> 次</td>
+            <td>${esc(rel.published_at)}</td>
+          </tr>`);
+        });
+      });
+      document.getElementById('ghReleasesTbody').innerHTML = relRows.join('') || '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无 Release 下载记录</td></tr>';
+
+      document.getElementById('ghReferrersTbody').innerHTML = (gh.referrers || []).map(r => `
+        <tr>
+          <td><strong>${esc(r.referrer)}</strong></td>
+          <td>${r.count} 次</td>
+          <td>${r.uniques} 人</td>
+        </tr>
+      `).join('') || '<tr><td colspan="3" style="color:var(--muted);text-align:center;">近 14 天暂无外部引流来源记录</td></tr>';
+
+      document.getElementById('ghStarsTbody').innerHTML = (gh.recent_stargazers || []).map(s => `
+        <tr>
+          <td><strong>${esc(s.login)}</strong></td>
+          <td>${esc(s.starred_at)}</td>
+          <td><a class="c-cyan" href="${esc(s.html_url)}" target="_blank" rel="noopener">查看主页 →</a></td>
+        </tr>
+      `).join('') || '<tr><td colspan="3" style="color:var(--muted);text-align:center;">暂无星标用户（新仓库等待第一位 Star）</td></tr>';
+
+      drawGitHubChart(gh);
+    }
+
+    function drawGitHubChart(gh) {
+      const cv = document.getElementById('ghTrafficChart');
+      if (!cv || cv.offsetParent === null) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.clientWidth || 700;
+      const h = 220;
+      cv.width = w * dpr;
+      cv.height = h * dpr;
+      const ctx = cv.getContext('2d');
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const views = gh.daily_views || [];
+      const clones = gh.daily_clones || [];
+      const daySet = new Set([...views.map(v => v.date), ...clones.map(c => c.date)]);
+      const days = Array.from(daySet).sort();
+      const vMap = Object.fromEntries(views.map(v => [v.date, v.count || 0]));
+      const cMap = Object.fromEntries(clones.map(c => [c.date, c.count || 0]));
+      const pts = days.length ? days.map(d => ({ label: d.slice(5), v: vMap[d] || 0, c: cMap[d] || 0 })) : [{ label: '--', v: 0, c: 0 }];
+      const maxVal = Math.max(4, ...pts.map(p => Math.max(p.v, p.c))) * 1.2;
+
+      const pad = { l: 44, r: 16, t: 16, b: 28 };
+      const cw = w - pad.l - pad.r;
+      const ch = h - pad.t - pad.b;
+
+      ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px sans-serif';
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.t + (ch / 4) * i;
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+        ctx.fillText(String(Math.round(maxVal * (1 - i / 4))), 6, y + 4);
+      }
+
+      const drawLine = (key, color, fill) => {
+        if (pts.length < 2) return;
+        ctx.beginPath();
+        pts.forEach((p, i) => {
+          const x = pad.l + (cw * i) / (pts.length - 1);
+          const y = pad.t + ch - (p[key] / maxVal) * ch;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+        ctx.lineTo(pad.l + cw, pad.t + ch);
+        ctx.lineTo(pad.l, pad.t + ch);
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+      };
+      drawLine('v', '#38bdf8', 'rgba(56,189,248,0.12)');
+      drawLine('c', '#a78bfa', 'rgba(167,139,250,0.12)');
+
+      const step = Math.max(1, Math.floor(pts.length / 7));
+      ctx.fillStyle = '#94a3b8';
+      for (let i = 0; i < pts.length; i += step) {
+        const x = pad.l + (pts.length > 1 ? (cw * i) / (pts.length - 1) : 0);
+        ctx.fillText(pts[i].label, Math.max(pad.l, x - 16), h - 8);
+      }
+    }
+
+    function renderDevices(list) {
+      const q = (document.getElementById('devSearch').value || '').trim().toLowerCase();
+      const filtered = q ? list.filter(d =>
+        (d.device_id + ' ' + d.username + ' ' + d.device_name + ' ' + d.platform).toLowerCase().includes(q)
+      ) : list;
+      document.getElementById('devicesTbody').innerHTML = filtered.map(d => `
+        <tr>
+          <td><strong>${esc(d.device_id)}</strong></td>
+          <td>${esc(d.username)}</td>
+          <td>${esc(d.device_name)}</td>
+          <td><span class="pill ${d.platform === 'Android' ? 'pill-green' : 'pill-cyan'}">${esc(d.platform)}</span></td>
+          <td>${d.online_status === 1 ? '<span class="pill pill-green">在线</span>' : '<span class="pill pill-slate">离线</span>'}</td>
+          <td>${esc(d.access_mode)}</td>
+          <td>${d.default_fps} FPS</td>
+          <td>${esc(d.default_codec)}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="8" style="color:var(--muted);text-align:center;">无匹配设备</td></tr>';
+    }
+
+    function drawCharts(data) {
+      drawRateLineChart(data.traffic.history || []);
+      drawConnDonut(data.db.conn_type_counts || {}, data.db.platform_counts || {});
+    }
+
+    function drawRateLineChart(history) {
+      const cv = document.getElementById('rateChart');
+      if (!cv || cv.offsetParent === null) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.clientWidth || 600;
+      const h = 220;
+      cv.width = w * dpr;
+      cv.height = h * dpr;
+      const ctx = cv.getContext('2d');
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const pad = { l: 62, r: 16, t: 16, b: 28 };
+      const cw = w - pad.l - pad.r;
+      const ch = h - pad.t - pad.b;
+
+      const pts = history.length ? history : [{ label: '--', rx_bps: 0, tx_bps: 0 }];
+      const maxVal = Math.max(1024, ...pts.map(p => Math.max(p.rx_bps || 0, p.tx_bps || 0))) * 1.15;
+
+      // Grid & Y labels
+      ctx.strokeStyle = 'rgba(148,163,184,0.12)';
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px sans-serif';
+      for (let i = 0; i <= 4; i++) {
+        const y = pad.t + (ch / 4) * i;
+        ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+        const val = maxVal * (1 - i / 4);
+        ctx.fillText(fmtRate(val), 4, y + 4);
+      }
+
+      const drawSeries = (key, color, fill) => {
+        if (pts.length < 2) return;
+        ctx.beginPath();
+        pts.forEach((p, idx) => {
+          const x = pad.l + (cw * idx) / (pts.length - 1);
+          const y = pad.t + ch - ((p[key] || 0) / maxVal) * ch;
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.lineTo(pad.l + cw, pad.t + ch);
+        ctx.lineTo(pad.l, pad.t + ch);
+        ctx.closePath();
+        ctx.fillStyle = fill;
+        ctx.fill();
+      };
+      drawSeries('tx_bps', '#38bdf8', 'rgba(56,189,248,0.12)');
+      drawSeries('rx_bps', '#34d399', 'rgba(52,211,153,0.10)');
+
+      // X labels
+      const step = Math.max(1, Math.floor(pts.length / 5));
+      ctx.fillStyle = '#94a3b8';
+      for (let i = 0; i < pts.length; i += step) {
+        const x = pad.l + (pts.length > 1 ? (cw * i) / (pts.length - 1) : 0);
+        ctx.fillText(pts[i].label || '', Math.max(pad.l, x - 22), h - 8);
+      }
+    }
+
+    function drawConnDonut(connMap, platMap) {
+      const cv = document.getElementById('connChart');
+      if (!cv || cv.offsetParent === null) return;
+      const dpr = window.devicePixelRatio || 1;
+      const size = Math.min(cv.clientWidth || 190, 200);
+      cv.width = size * dpr;
+      cv.height = size * dpr;
+      const ctx = cv.getContext('2d');
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, size, size);
+
+      const colors = { P2P_UDP: '#34d399', RELAY_UDP: '#38bdf8', RELAY_TCP: '#fbbf24' };
+      const entries = Object.entries(connMap);
+      const total = entries.reduce((s, [, v]) => s + v, 0);
+
+      const cx = size / 2, cy = size / 2, r = size * 0.38;
+      if (total === 0) {
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(148,163,184,0.2)'; ctx.lineWidth = 22; ctx.stroke();
+      } else {
+        let start = -Math.PI / 2;
+        entries.forEach(([k, v]) => {
+          const ang = (v / total) * Math.PI * 2;
+          ctx.beginPath(); ctx.arc(cx, cy, r, start, start + ang);
+          ctx.strokeStyle = colors[k] || '#a78bfa'; ctx.lineWidth = 22; ctx.stroke();
+          start += ang;
+        });
+      }
+      ctx.fillStyle = '#f1f5f9';
+      ctx.font = 'bold 18px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(total), cx, cy + 4);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '11px sans-serif';
+      ctx.fillText('总会话', cx, cy + 20);
+
+      const legend = document.getElementById('connLegend');
+      const connRows = entries.map(([k, v]) => {
+        const pct = total ? Math.round((v / total) * 100) : 0;
+        const c = colors[k] || '#a78bfa';
+        return `<div><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${c};margin-right:6px;"></span>${esc(k)}：<strong>${v}</strong> (${pct}%)</div>`;
+      }).join('');
+      const platRows = Object.entries(platMap).map(([k, v]) => `<div>${esc(k)} 设备：<strong>${v}</strong> 台</div>`).join('');
+      legend.innerHTML = (connRows || '<div style="color:var(--muted)">暂无会话数据</div>') +
+        '<hr style="border:none;border-top:1px solid rgba(148,163,184,0.16);margin:8px 0;">' +
+        (platRows || '');
+    }
+
+    // Boot: check existing session
+    (async () => {
+      try {
+        await api('/overview');
+        showApp();
+      } catch {
+        showLogin();
+      }
+    })();
+  </script>
+</body>
+</html>

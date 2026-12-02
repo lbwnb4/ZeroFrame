@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,9 +17,25 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
-const onlineWindowSeconds = 45
+const (
+	onlineWindowSeconds      = 45
+	minAccountLen            = 3
+	maxAccountLen            = 32
+	minPasswordLen           = 6
+	maxLoginFailuresPerIP    = 5
+	maxLoginFailuresGlobal   = 10
+	loginLockoutWindowSec    = 600
+)
+
+type failBucket struct {
+	Count       int
+	WindowStart int64
+	LockedUntil int64
+}
 
 type DeviceRecord struct {
 	ID       string `json:"id"`
@@ -39,23 +57,34 @@ type PersistedState struct {
 }
 
 type DirectoryServer struct {
-	mu         sync.RWMutex
-	dataFile   string
-	state      PersistedState
-	nowFunc    func() int64
-	pg         *PGStore
-	lastOnline map[string]bool
+	mu           sync.RWMutex
+	dataFile     string
+	state        PersistedState
+	nowFunc      func() int64
+	pg           *PGStore
+	lastOnline   map[string]bool
+	ipFailures   map[string]*failBucket
+	acctFailures map[string]*failBucket
+	relayQueue   *RelayQueueManager
 }
 
 func NewDirectoryServer(dataFile string) *DirectoryServer {
+	nowFn := func() int64 { return time.Now().Unix() }
+	qCfgFile := ""
+	if dataFile != "" {
+		qCfgFile = filepath.Join(filepath.Dir(dataFile), "relay_queue.json")
+	}
 	s := &DirectoryServer{
 		dataFile: dataFile,
 		state: PersistedState{
 			Accounts: map[string]*AccountRecord{},
 			Tokens:   map[string]string{},
 		},
-		nowFunc:    func() int64 { return time.Now().Unix() },
-		lastOnline: map[string]bool{},
+		nowFunc:      nowFn,
+		lastOnline:   map[string]bool{},
+		ipFailures:   map[string]*failBucket{},
+		acctFailures: map[string]*failBucket{},
+		relayQueue:   NewRelayQueueManager(qCfgFile, os.Getenv("ZEROFRAME_ADMIN_SECRET"), nowFn),
 	}
 	s.load()
 	return s
@@ -144,6 +173,8 @@ func (s *DirectoryServer) Handler() http.Handler {
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "db": s.pg != nil})
 	})
+	mux.HandleFunc("/api/rp/register", s.handleRegister)
+	mux.HandleFunc("/api/rp/check-account", s.handleCheckAccount)
 	mux.HandleFunc("/api/rp/login", s.handleLogin)
 	mux.HandleFunc("/api/rp/heartbeat", s.handleHeartbeat)
 	mux.HandleFunc("/api/rp/logout", s.handleLogout)
@@ -151,6 +182,13 @@ func (s *DirectoryServer) Handler() http.Handler {
 	mux.HandleFunc("/api/rp/config", s.handleConfig)
 	mux.HandleFunc("/api/rp/session", s.handleSession)
 	mux.HandleFunc("/api/rp/stats", s.handleStats)
+	mux.HandleFunc("/api/rp/relay/acquire", s.handleRelayAcquire)
+	mux.HandleFunc("/api/rp/relay/heartbeat", s.handleRelayHeartbeat)
+	mux.HandleFunc("/api/rp/relay/release", s.handleRelayRelease)
+	mux.HandleFunc("/api/rp/relay/status", s.handleRelayStatus)
+	mux.HandleFunc("/api/rp/relay/admin/state", s.handleRelayAdminState)
+	mux.HandleFunc("/api/rp/relay/admin/config", s.handleRelayAdminConfig)
+	mux.HandleFunc("/api/rp/relay/admin/kick", s.handleRelayAdminKick)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			writeJSON(w, http.StatusNoContent, nil)
@@ -166,6 +204,150 @@ type loginReq struct {
 	DeviceID string `json:"device_id"`
 	Hostname string `json:"hostname"`
 	Platform string `json:"platform"`
+}
+
+func validateAccountName(raw string) (string, string, string) {
+	trimmed := strings.TrimSpace(raw)
+	n := utf8.RuneCountInString(trimmed)
+	if n < minAccountLen || n > maxAccountLen {
+		return "", "", fmt.Sprintf("账号名长度需在 %d~%d 个字符之间", minAccountLen, maxAccountLen)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", "", "账号名不能包含空格或控制字符"
+		}
+	}
+	return normalizeAccount(trimmed), trimmed, ""
+}
+
+func validateNewPassword(accKey, raw string) (string, string) {
+	pw := strings.TrimSpace(raw)
+	if utf8.RuneCountInString(pw) < minPasswordLen {
+		return "", fmt.Sprintf("密码长度至少为 %d 位", minPasswordLen)
+	}
+	if strings.EqualFold(pw, accKey) {
+		return "", "密码不能与账号名相同，请设置更安全的密码"
+	}
+	return pw, ""
+}
+
+func clientIP(r *http.Request) string {
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if parts := strings.Split(xff, ","); len(parts) > 0 {
+			if ip := strings.TrimSpace(parts[0]); ip != "" {
+				return ip
+			}
+		}
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func checkLocked(b *failBucket, now int64) int64 {
+	if b == nil {
+		return 0
+	}
+	if b.LockedUntil > now {
+		return b.LockedUntil - now
+	}
+	return 0
+}
+
+func recordFailure(m map[string]*failBucket, key string, maxAttempts int, now int64) (remaining int, lockedSec int64) {
+	b, ok := m[key]
+	if !ok || now-b.WindowStart > loginLockoutWindowSec || (b.LockedUntil > 0 && now >= b.LockedUntil) {
+		b = &failBucket{WindowStart: now}
+		m[key] = b
+	}
+	b.Count++
+	if b.Count >= maxAttempts {
+		b.LockedUntil = now + loginLockoutWindowSec
+		return 0, loginLockoutWindowSec
+	}
+	return maxAttempts - b.Count, 0
+}
+
+func (s *DirectoryServer) accountExistsLocked(accKey string) bool {
+	if _, exists := s.state.Accounts[accKey]; exists {
+		return true
+	}
+	if s.pg != nil {
+		if exists, err := s.pg.UserExists(accKey); err == nil && exists {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *DirectoryServer) handleCheckAccount(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		return
+	}
+	accKey, _, errMsg := validateAccountName(r.URL.Query().Get("account"))
+	if errMsg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "available": false, "error": errMsg})
+		return
+	}
+	s.mu.RLock()
+	exists := s.accountExistsLocked(accKey)
+	s.mu.RUnlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"account":   accKey,
+		"available": !exists,
+	})
+}
+
+func (s *DirectoryServer) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"})
+		return
+	}
+	var req loginReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	accKey, displayName, errMsg := validateAccountName(req.Account)
+	if errMsg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": errMsg, "code": "invalid_account"})
+		return
+	}
+	password, pwErr := validateNewPassword(accKey, req.Password)
+	if pwErr != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": pwErr, "code": "weak_password"})
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.accountExistsLocked(accKey) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "该账号名已被注册，请更换其他账号名",
+			"code":  "account_exists",
+		})
+		return
+	}
+
+	salt := randomHex(16)
+	acc := &AccountRecord{
+		DisplayName:  displayName,
+		PasswordSalt: salt,
+		PasswordHash: hashPassword(salt, password),
+		Devices:      map[string]*DeviceRecord{},
+	}
+	s.state.Accounts[accKey] = acc
+	log.Printf("registered account: %s", accKey)
+
+	s.completeAuthLocked(w, accKey, acc, req, "REGISTER", "注册新账号并绑定设备上线")
 }
 
 func (s *DirectoryServer) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -185,28 +367,70 @@ func (s *DirectoryServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := clientIP(r)
+	ipKey := ip + "|" + accKey
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	acc, exists := s.state.Accounts[accKey]
-	if !exists {
-		salt := randomHex(16)
-		acc = &AccountRecord{
-			DisplayName:  strings.TrimSpace(req.Account),
-			PasswordSalt: salt,
-			PasswordHash: hashPassword(salt, password),
-			Devices:      map[string]*DeviceRecord{},
-		}
-		s.state.Accounts[accKey] = acc
-		log.Printf("registered account: %s", accKey)
-	} else {
-		candidate := hashPassword(acc.PasswordSalt, password)
-		if subtle.ConstantTimeCompare([]byte(candidate), []byte(acc.PasswordHash)) != 1 {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "密码错误"})
-			return
-		}
+	now := s.nowFunc()
+	if wait := checkLocked(s.ipFailures[ipKey], now); wait > 0 {
+		mins := (wait + 59) / 60
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":           fmt.Sprintf("密码错误次数过多，请 %d 分钟后再试", mins),
+			"code":            "rate_limited",
+			"retry_after_sec": wait,
+		})
+		return
+	}
+	if wait := checkLocked(s.acctFailures[accKey], now); wait > 0 {
+		mins := (wait + 59) / 60
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":           fmt.Sprintf("该账号异常尝试过多，已临时保护锁定，请 %d 分钟后再试", mins),
+			"code":            "rate_limited",
+			"retry_after_sec": wait,
+		})
+		return
 	}
 
+	acc, exists := s.state.Accounts[accKey]
+	if !exists {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": "该账号不存在，请先点击「注册新账号」",
+			"code":  "account_not_found",
+		})
+		return
+	}
+
+	candidate := hashPassword(acc.PasswordSalt, password)
+	if subtle.ConstantTimeCompare([]byte(candidate), []byte(acc.PasswordHash)) != 1 {
+		remIP, lockIP := recordFailure(s.ipFailures, ipKey, maxLoginFailuresPerIP, now)
+		_, lockGlobal := recordFailure(s.acctFailures, accKey, maxLoginFailuresGlobal, now)
+		if lockIP > 0 || lockGlobal > 0 {
+			wait := lockIP
+			if lockGlobal > wait {
+				wait = lockGlobal
+			}
+			mins := (wait + 59) / 60
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":           fmt.Sprintf("密码连续错误过多，账号已锁定 %d 分钟以防未授权访问", mins),
+				"code":            "rate_limited",
+				"retry_after_sec": wait,
+			})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"error": fmt.Sprintf("密码错误（还可尝试 %d 次）", remIP),
+			"code":  "wrong_password",
+		})
+		return
+	}
+
+	delete(s.ipFailures, ipKey)
+	s.completeAuthLocked(w, accKey, acc, req, "LOGIN", "账号登录并绑定设备上线")
+}
+
+func (s *DirectoryServer) completeAuthLocked(w http.ResponseWriter, accKey string, acc *AccountRecord, req loginReq, eventType, eventPrefix string) {
 	now := s.nowFunc()
 	deviceID := strings.TrimSpace(req.DeviceID)
 	if deviceID != "" {
@@ -234,14 +458,14 @@ func (s *DirectoryServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			uid, err := s.pg.EnsureUser(accKey, accHash, accDisplay)
 			if err != nil {
-				log.Printf("pg login EnsureUser failed: %v", err)
+				log.Printf("pg %s EnsureUser failed: %v", eventType, err)
 				return
 			}
 			if deviceID != "" {
 				if err := s.pg.UpsertDevice(uid, deviceID, hostname, platform, true); err != nil {
-					log.Printf("pg login UpsertDevice failed: %v", err)
+					log.Printf("pg %s UpsertDevice failed: %v", eventType, err)
 				}
-				_ = s.pg.InsertLog(uid, deviceID, "LOGIN", "账号登录并绑定设备上线 ("+platform+")")
+				_ = s.pg.InsertLog(uid, deviceID, eventType, eventPrefix+" ("+platform+")")
 			}
 		}()
 	}

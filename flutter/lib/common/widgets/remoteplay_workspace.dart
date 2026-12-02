@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/remote_device_policy.dart';
+import 'package:flutter_hbb/common/relay_queue_manager.dart';
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
 import 'package:flutter_hbb/common/widgets/remoteplay_consent_card.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -937,117 +938,228 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
       text: gFFI.userModel.displayNameOrUserName,
     );
     final passwordController = TextEditingController();
+    final confirmPasswordController = TextEditingController();
     var obscure = true;
+    var isRegister = false;
+    var submitting = false;
     String? error;
+    DirectoryLoginResult? authResult;
+    var finalAccount = '';
+    var finalPassword = '';
+    var finalIsRegister = false;
 
     final ok = await showDialog<bool>(
       context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: const Text('登录账户'),
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 380),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  '两端设备登录相同的账号与密码后，即可免确认直接远控。',
-                  style: TextStyle(fontSize: 13),
-                ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: accountController,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: '账号',
-                    prefixIcon: Icon(Icons.person_outline),
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: passwordController,
-                  obscureText: obscure,
-                  decoration: InputDecoration(
-                    labelText: '密码',
-                    prefixIcon: const Icon(Icons.lock_outline),
-                    border: const OutlineInputBorder(),
-                    suffixIcon: IconButton(
-                      icon: Icon(obscure
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off),
-                      onPressed: () => setDialogState(() => obscure = !obscure),
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          Future<void> submit() async {
+            if (submitting) return;
+            final account = accountController.text.trim();
+            final password = passwordController.text.trim();
+            final confirm = confirmPasswordController.text.trim();
+            if (account.isEmpty || password.isEmpty) {
+              setDialogState(() => error = '请输入账号和密码');
+              return;
+            }
+            if (isRegister) {
+              if (account.runes.length < 3 || account.runes.length > 32) {
+                setDialogState(() => error = '账号名长度需在 3~32 个字符之间');
+                return;
+              }
+              if (RegExp(r'\s').hasMatch(account)) {
+                setDialogState(() => error = '账号名不能包含空格');
+                return;
+              }
+              if (password.runes.length < 6) {
+                setDialogState(() => error = '注册密码长度至少为 6 位');
+                return;
+              }
+              if (password.toLowerCase() == account.toLowerCase()) {
+                setDialogState(() => error = '密码不能与账号名相同，请设置更安全的密码');
+                return;
+              }
+              if (password != confirm) {
+                setDialogState(() => error = '两次输入的密码不一致');
+                return;
+              }
+            }
+
+            setDialogState(() {
+              submitting = true;
+              error = null;
+            });
+            try {
+              final myId = (await bind.mainGetMyId()).trim();
+              final res = isRegister
+                  ? await RemotePlayDirectoryClient.register(
+                      account: account,
+                      password: password,
+                      deviceId: myId,
+                    )
+                  : await RemotePlayDirectoryClient.login(
+                      account: account,
+                      password: password,
+                      deviceId: myId,
+                    );
+              if (!res.ok || res.token.isEmpty) {
+                setDialogState(() {
+                  submitting = false;
+                  error = res.reachable
+                      ? (res.error.isEmpty ? '账号目录未返回会话凭证' : res.error)
+                      : '无法连接账号目录，请检查本机网络';
+                });
+                return;
+              }
+              authResult = res;
+              finalAccount = account;
+              finalPassword = password;
+              finalIsRegister = isRegister;
+              if (dialogContext.mounted) {
+                Navigator.pop(dialogContext, true);
+              }
+            } catch (_) {
+              setDialogState(() {
+                submitting = false;
+                error = '请求失败，请检查网络后重试';
+              });
+            }
+          }
+
+          return AlertDialog(
+            title: Text(isRegister ? '注册新账户' : '登录账户'),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 400),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment<bool>(
+                          value: false,
+                          label: Text('登录账号'),
+                          icon: Icon(Icons.login, size: 16),
+                        ),
+                        ButtonSegment<bool>(
+                          value: true,
+                          label: Text('注册新账号'),
+                          icon: Icon(Icons.person_add_alt_1, size: 16),
+                        ),
+                      ],
+                      selected: {isRegister},
+                      onSelectionChanged: submitting
+                          ? null
+                          : (sel) => setDialogState(() {
+                                isRegister = sel.first;
+                                error = null;
+                              }),
                     ),
-                  ),
-                  onSubmitted: (_) {
-                    if (accountController.text.trim().isEmpty ||
-                        passwordController.text.trim().isEmpty) {
-                      setDialogState(() => error = '请输入账号和密码');
-                      return;
-                    }
-                    Navigator.pop(context, true);
-                  },
-                ),
-                if (error != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    error!,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                      fontSize: 12,
+                    const SizedBox(height: 12),
+                    Text(
+                      isRegister
+                          ? '账号名全局唯一不可重名，请设置至少 6 位独立密码以保护你的设备。'
+                          : '两端设备登录相同的账号与密码后，即可免确认直接远控。',
+                      style: const TextStyle(fontSize: 12.5),
                     ),
-                  ),
-                ],
-              ],
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: accountController,
+                      enabled: !submitting,
+                      autofocus: true,
+                      decoration: InputDecoration(
+                        labelText: isRegister ? '账号（3~32位，不可与已有账号重名）' : '账号',
+                        prefixIcon: const Icon(Icons.person_outline),
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: passwordController,
+                      enabled: !submitting,
+                      obscureText: obscure,
+                      decoration: InputDecoration(
+                        labelText: isRegister ? '密码（至少 6 位，不能与账号相同）' : '密码',
+                        prefixIcon: const Icon(Icons.lock_outline),
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          icon: Icon(obscure
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off),
+                          onPressed: () =>
+                              setDialogState(() => obscure = !obscure),
+                        ),
+                      ),
+                      onSubmitted: (_) {
+                        if (!isRegister) submit();
+                      },
+                    ),
+                    if (isRegister) ...[
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: confirmPasswordController,
+                        enabled: !submitting,
+                        obscureText: obscure,
+                        decoration: const InputDecoration(
+                          labelText: '确认密码',
+                          prefixIcon: Icon(Icons.verified_user_outlined),
+                          border: OutlineInputBorder(),
+                        ),
+                        onSubmitted: (_) => submit(),
+                      ),
+                    ],
+                    if (error != null) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        error!,
+                        style: TextStyle(
+                          color: Theme.of(dialogContext).colorScheme.error,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (accountController.text.trim().isEmpty ||
-                    passwordController.text.trim().isEmpty) {
-                  setDialogState(() => error = '请输入账号和密码');
-                  return;
-                }
-                Navigator.pop(context, true);
-              },
-              child: const Text('登录'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: submitting
+                    ? null
+                    : () => Navigator.pop(dialogContext, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: submitting ? null : submit,
+                child: submitting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : Text(isRegister ? '注册并登录' : '登录'),
+              ),
+            ],
+          );
+        },
       ),
     );
-    final account = accountController.text.trim();
-    final password = passwordController.text.trim();
     accountController.dispose();
     passwordController.dispose();
-    if (ok == true) {
-      final myId = (await bind.mainGetMyId()).trim();
-      final res = await RemotePlayDirectoryClient.login(
-        account: account,
-        password: password,
-        deviceId: myId,
-      );
-      if (!res.ok || res.token.isEmpty) {
-        showToast(res.reachable
-            ? (res.error.isEmpty ? '账号目录未返回会话凭证' : res.error)
-            : '无法连接账号目录，请检查本机网络');
-        return;
-      }
+    confirmPasswordController.dispose();
+    if (ok == true && authResult != null) {
       await gFFI.userModel.loginLocalAccount(
-        account: account,
-        password: password,
-        directoryToken: res.token,
+        account: finalAccount,
+        password: finalPassword,
+        directoryToken: authResult!.token,
       );
       if (mounted) {
-        setState(() => _directoryAccountPeers = res.devices);
+        setState(() => _directoryAccountPeers = authResult!.devices);
       }
-      showToast('已登录账户：$account');
+      showToast(finalIsRegister
+          ? '注册成功并已登录：$finalAccount'
+          : '已登录账户：$finalAccount');
       unawaited(_refreshDiscoveredAccountPeers(scan: true));
       if (mounted) setState(() {});
     }
@@ -1104,7 +1216,11 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
       );
     }
     if (!mounted) return;
-    unawaited(_reportOutboundSession(id));
+    final slotGranted = await RelayQueueManager.ensureSlotOrQueue(
+      context,
+      peerId: id,
+    );
+    if (!slotGranted || !mounted) return;
     connect(context, id,
         isFileTransfer: false,
         isTerminal: mode == RemoteConnectionMode.terminal,

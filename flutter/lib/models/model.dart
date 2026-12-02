@@ -38,6 +38,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:vector_math/vector_math.dart' show Vector2;
 
+import 'package:flutter_hbb/common/relay_queue_manager.dart';
 import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
@@ -282,6 +283,11 @@ class FfiModel with ChangeNotifier {
     _secure = secure;
     _direct = direct;
     parent.target?.qualityMonitorModel.updateConnectionMode(direct, streamType);
+    RelayQueueManager.onConnectionMode(
+      peerId,
+      direct: direct,
+      streamType: streamType,
+    );
     final sid = parent.target?.sessionId;
     if (sid != null) {
       parent.target?.qualityMonitorModel.checkShowQualityMonitor(sid);
@@ -4374,6 +4380,12 @@ class FFI {
       ffiModel.pi.currentDisplay = display;
     }
     qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    RelayQueueManager.attachSession(
+      id,
+      onRevoked: (_) async {
+        await close();
+      },
+    );
     if (isDesktop && connType == ConnType.defaultConn) {
       textureModel.updateCurrentDisplay(display ?? 0);
     }
@@ -4606,6 +4618,7 @@ class FFI {
     if (closeSession) {
       await bind.sessionClose(sessionId: sessionId);
     }
+    RelayQueueManager.releasePeer(id);
     debugPrint('model $id closed');
     id = '';
   }
