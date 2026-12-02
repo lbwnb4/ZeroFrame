@@ -1,0 +1,999 @@
+use hbb_common::{bail, lazy_static, log, ResultType};
+use std::{
+    collections::HashSet,
+    mem::{size_of, zeroed},
+    ptr::null_mut,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use winapi::{
+    shared::{
+        guiddef::GUID,
+        minwindef::{DWORD, FALSE, TRUE},
+        ntdef::{HANDLE, NULL, WCHAR},
+        winerror::ERROR_IO_PENDING,
+    },
+    um::{
+        errhandlingapi::GetLastError,
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
+        ioapiset::{DeviceIoControl, GetOverlappedResult},
+        minwinbase::OVERLAPPED,
+        setupapi::{
+            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+            SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+            SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+        },
+        synchapi::{CreateEventW, WaitForSingleObject},
+        winbase::{
+            SetThreadExecutionState, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_WRITE_THROUGH, WAIT_OBJECT_0,
+        },
+        wingdi::{
+            DEVMODEW, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER, DISPLAYCONFIG_PATH_INFO, DISPLAY_DEVICEW,
+            DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE,
+            DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, QDC_ALL_PATHS,
+            QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
+            SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL, SDC_USE_DATABASE_CURRENT,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+        },
+        winnt::{
+            ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE, LONG,
+        },
+        winuser::{
+            ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsExW,
+            SendMessageTimeoutW, SystemParametersInfoW, CDS_NORESET, CDS_SET_PRIMARY,
+            CDS_UPDATEREGISTRY, DISP_CHANGE_SUCCESSFUL, ENUM_CURRENT_SETTINGS,
+            ENUM_REGISTRY_SETTINGS, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG,
+            SPIF_SENDCHANGE, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, WM_SYSCOMMAND,
+        },
+    },
+};
+use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+
+const VDD_ADAPTER_GUID: GUID = GUID {
+    Data1: 0x00b41627,
+    Data2: 0x04c4,
+    Data3: 0x429e,
+    Data4: [0xa2, 0x6e, 0x02, 0x65, 0xcf, 0x50, 0xc8, 0xfa],
+};
+const VDD_ADAPTER_NAME: &str = "Parsec Virtual Display Adapter";
+const VDD_IOCTL_ADD: DWORD = 0x0022_e004;
+const VDD_IOCTL_REMOVE: DWORD = 0x0022_a008;
+const VDD_IOCTL_UPDATE: DWORD = 0x0022_a00c;
+const VDD_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
+const VDD_ENUM_TIMEOUT: Duration = Duration::from_secs(3);
+const VDD_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetDisplayConfigBufferSizes(
+        flags: DWORD,
+        num_path_array_elements: *mut DWORD,
+        num_mode_info_array_elements: *mut DWORD,
+    ) -> LONG;
+    fn QueryDisplayConfig(
+        flags: DWORD,
+        num_path_array_elements: *mut DWORD,
+        path_array: *mut DISPLAYCONFIG_PATH_INFO,
+        num_mode_info_array_elements: *mut DWORD,
+        mode_info_array: *mut DISPLAYCONFIG_MODE_INFO,
+        current_topology_id: *mut DWORD,
+    ) -> LONG;
+    fn SetDisplayConfig(
+        num_path_array_elements: DWORD,
+        path_array: *const DISPLAYCONFIG_PATH_INFO,
+        num_mode_info_array_elements: DWORD,
+        mode_info_array: *const DISPLAYCONFIG_MODE_INFO,
+        flags: DWORD,
+    ) -> LONG;
+}
+
+struct SavedDisplayConfig {
+    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+}
+
+struct SavedDisplay {
+    name: [WCHAR; 32],
+    dm: DEVMODEW,
+    primary: bool,
+}
+
+type PhysicalTargetId = (i32, u32, u32);
+
+pub struct ParsecVddSession {
+    stop: Arc<AtomicBool>,
+    heartbeat: Option<JoinHandle<()>>,
+    saved_config: Option<SavedDisplayConfig>,
+    saved_physical: Vec<SavedDisplay>,
+    initial_physical_targets: HashSet<PhysicalTargetId>,
+    switched_topology: bool,
+    activated_at: Instant,
+    physical_was_detached: bool,
+    physical_wake_hits: u8,
+}
+
+lazy_static::lazy_static! {
+    static ref GLOBAL_VDD_SESSION: Mutex<Option<ParsecVddSession>> = Mutex::new(None);
+    static ref LAST_VDD_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+    static ref LAST_LOCAL_USER_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+}
+
+pub fn notify_local_user_activity() {
+    if is_global_active() {
+        *LAST_LOCAL_USER_ACTIVITY.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+fn has_local_user_activity_since(cutoff: Instant) -> bool {
+    LAST_LOCAL_USER_ACTIVITY
+        .lock()
+        .unwrap()
+        .is_some_and(|at| at >= cutoff)
+}
+
+pub fn is_available() -> bool {
+    if let Some(handle) = open_device_handle() {
+        unsafe {
+            CloseHandle(handle);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub fn is_global_active() -> bool {
+    GLOBAL_VDD_SESSION.lock().unwrap().is_some()
+}
+
+pub fn activate_global(target_width: u32, target_height: u32, min_hz: u32) -> ResultType<bool> {
+    if LAST_VDD_FAILURE
+        .lock()
+        .unwrap()
+        .is_some_and(|at| at.elapsed() < VDD_FAILURE_COOLDOWN)
+    {
+        return Ok(false);
+    }
+    let mut guard = GLOBAL_VDD_SESSION.lock().unwrap();
+    if guard.is_some() {
+        return Ok(false);
+    }
+    match ParsecVddSession::activate(target_width, target_height, min_hz) {
+        Ok(Some(session)) => {
+            *guard = Some(session);
+            *LAST_VDD_FAILURE.lock().unwrap() = None;
+            Ok(true)
+        }
+        Ok(None) => Ok(false),
+        Err(err) => {
+            *LAST_VDD_FAILURE.lock().unwrap() = Some(Instant::now());
+            Err(err)
+        }
+    }
+}
+
+pub fn release_global() {
+    let session = GLOBAL_VDD_SESSION.lock().unwrap().take();
+    drop(session);
+}
+
+pub fn check_global_physical_wake() -> bool {
+    let should_release = {
+        let mut guard = GLOBAL_VDD_SESSION.lock().unwrap();
+        guard
+            .as_mut()
+            .is_some_and(ParsecVddSession::check_physical_monitor_woke_up)
+    };
+    if should_release {
+        release_global();
+        true
+    } else {
+        false
+    }
+}
+
+fn sampled_pixel_hash(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ (data.len() as u64);
+    for &b in data.iter().step_by(16) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn confirm_gdi_pixels_changing(display_idx: usize) -> bool {
+    use scrap::{Frame, TraitCapturer, TraitPixelBuffer};
+
+    let Ok(displays) = crate::display_service::try_get_displays() else {
+        return false;
+    };
+    let Some(display) = displays.into_iter().nth(display_idx) else {
+        return false;
+    };
+    let Ok(mut probe) = scrap::Capturer::new(display) else {
+        return false;
+    };
+    if !probe.is_gdi() && !probe.set_gdi() {
+        return false;
+    }
+    probe.release_dxgi_while_using_gdi();
+    let first_hash = match probe.frame(Duration::ZERO) {
+        Ok(Frame::PixelBuffer(frame)) if !frame.data().is_empty() => {
+            sampled_pixel_hash(frame.data())
+        }
+        _ => return false,
+    };
+    thread::sleep(Duration::from_millis(125));
+    match probe.frame(Duration::ZERO) {
+        Ok(Frame::PixelBuffer(frame)) if !frame.data().is_empty() => {
+            sampled_pixel_hash(frame.data()) != first_hash
+        }
+        _ => false,
+    }
+}
+
+impl ParsecVddSession {
+    pub fn activate(
+        target_width: u32,
+        target_height: u32,
+        min_hz: u32,
+    ) -> ResultType<Option<Self>> {
+        let Some(handle) = open_device_handle() else {
+            return Ok(None);
+        };
+
+        let saved_config = snapshot_display_config();
+        let saved_physical = snapshot_physical_displays();
+        let physical_hz = saved_physical
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| saved_physical.first())
+            .map(|d| d.dm.dmDisplayFrequency)
+            .unwrap_or(0);
+        let target_hz = physical_hz.max(min_hz).clamp(60, 240);
+        let width = target_width.max(640);
+        let height = target_height.max(480);
+
+        if let Err(err) = write_vdd_preset(width, height, target_hz) {
+            log::warn!("Failed to write Parsec VDD preset registry entry: {err}");
+        }
+
+        let Some(index) = vdd_ioctl(handle, VDD_IOCTL_ADD, &[]) else {
+            unsafe {
+                CloseHandle(handle);
+            }
+            bail!("Parsec VDD_IOCTL_ADD failed");
+        };
+        let _ = vdd_ioctl(handle, VDD_IOCTL_UPDATE, &[]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let handle_raw = handle as usize;
+        let heartbeat = thread::spawn(move || {
+            let h = handle_raw as HANDLE;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _ = vdd_ioctl(h, VDD_IOCTL_UPDATE, &[]);
+                thread::sleep(VDD_HEARTBEAT_INTERVAL);
+            }
+            let idx_be = (index as u16).to_be_bytes();
+            let _ = vdd_ioctl(h, VDD_IOCTL_REMOVE, &idx_be);
+            unsafe {
+                CloseHandle(h);
+            }
+        });
+
+        let mut session = Self {
+            stop,
+            heartbeat: Some(heartbeat),
+            saved_config,
+            saved_physical,
+            initial_physical_targets: HashSet::new(),
+            switched_topology: false,
+            activated_at: Instant::now(),
+            physical_was_detached: false,
+            physical_wake_hits: 0,
+        };
+
+        let Some(vdd_name) = wait_for_vdd_display(VDD_ENUM_TIMEOUT) else {
+            bail!("Parsec virtual display did not appear within {:?}", VDD_ENUM_TIMEOUT);
+        };
+
+        let applied_hz = switch_to_vdd_only(
+            &vdd_name,
+            width,
+            height,
+            target_hz,
+            &session.saved_physical,
+        )?;
+        session.switched_topology = true;
+        session.activated_at = Instant::now();
+        thread::sleep(Duration::from_millis(250));
+        session.physical_was_detached = !has_active_physical_display();
+        session.initial_physical_targets = query_available_physical_targets();
+        *LAST_LOCAL_USER_ACTIVITY.lock().unwrap() = None;
+        log::info!(
+            "Parsec VDD activated for monitor-off DXGI capture: index={} mode={}x{}@{}Hz physical_detached={} initial_targets={}",
+            index,
+            width,
+            height,
+            applied_hz,
+            session.physical_was_detached,
+            session.initial_physical_targets.len()
+        );
+        Ok(Some(session))
+    }
+
+    pub fn check_physical_monitor_woke_up(&mut self) -> bool {
+        if self.activated_at.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        let local_activity =
+            has_local_user_activity_since(self.activated_at + Duration::from_secs(2));
+        if local_activity {
+            log::info!(
+                "Local physical user input detected while Parsec VDD active; releasing VDD to restore physical monitor"
+            );
+            return true;
+        }
+        let woke = if self.physical_was_detached {
+            if has_active_physical_display() {
+                true
+            } else {
+                let current_targets = query_available_physical_targets();
+                has_new_physical_target(&self.initial_physical_targets, &current_targets)
+            }
+        } else {
+            probe_physical_dxgi_alive()
+        };
+        if woke {
+            self.physical_wake_hits = self.physical_wake_hits.saturating_add(1);
+            if self.physical_wake_hits >= 2 {
+                log::info!(
+                    "Physical monitor woke up (physical_was_detached={}); releasing Parsec VDD",
+                    self.physical_was_detached
+                );
+                return true;
+            }
+        } else {
+            self.physical_wake_hits = 0;
+        }
+        false
+    }
+}
+
+impl Drop for ParsecVddSession {
+    fn drop(&mut self) {
+        // Restore physical displays BEFORE unplugging Parsec VDD so Windows never
+        // drops to 0 active displays (which tears down Explorer WorkerW / wallpaper
+        // engines, causes "No displays" on reconnect, and resets desktop windows).
+        if self.switched_topology {
+            restore_physical_displays(self.saved_config.as_ref(), &self.saved_physical);
+            thread::sleep(Duration::from_millis(200));
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.heartbeat.take() {
+            let _ = handle.join();
+        }
+        if self.switched_topology {
+            thread::sleep(Duration::from_millis(150));
+            if !has_active_physical_display()
+                && (!self.saved_physical.is_empty() || !query_available_physical_targets().is_empty())
+            {
+                restore_physical_displays(self.saved_config.as_ref(), &self.saved_physical);
+            }
+            wake_physical_monitor();
+            spawn_wallpaper_refresh();
+        }
+        *LAST_LOCAL_USER_ACTIVITY.lock().unwrap() = None;
+        log::info!(
+            "Parsec VDD session released and physical display restored (physical_active={})",
+            has_active_physical_display()
+        );
+    }
+}
+
+fn open_device_handle() -> Option<HANDLE> {
+    unsafe {
+        let mut guid = VDD_ADAPTER_GUID;
+        let dev_info = SetupDiGetClassDevsW(
+            &mut guid,
+            null_mut(),
+            null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        );
+        if dev_info == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut result = None;
+        let mut idx: DWORD = 0;
+        loop {
+            let mut iface: SP_DEVICE_INTERFACE_DATA = zeroed();
+            iface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as DWORD;
+            if SetupDiEnumDeviceInterfaces(dev_info, null_mut(), &mut guid, idx, &mut iface)
+                == FALSE
+            {
+                break;
+            }
+            idx += 1;
+
+            let mut required: DWORD = 0;
+            SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &mut iface,
+                null_mut(),
+                0,
+                &mut required,
+                null_mut(),
+            );
+            if required == 0 {
+                continue;
+            }
+            let mut buf = vec![0u8; required as usize];
+            let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+            (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as DWORD;
+            if SetupDiGetDeviceInterfaceDetailW(
+                dev_info,
+                &mut iface,
+                detail,
+                required,
+                null_mut(),
+                null_mut(),
+            ) == FALSE
+            {
+                continue;
+            }
+            let path_ptr = (*detail).DevicePath.as_ptr();
+            let handle = CreateFileW(
+                path_ptr,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null_mut(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL
+                    | FILE_FLAG_NO_BUFFERING
+                    | FILE_FLAG_OVERLAPPED
+                    | FILE_FLAG_WRITE_THROUGH,
+                null_mut(),
+            );
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                result = Some(handle);
+                break;
+            }
+        }
+        SetupDiDestroyDeviceInfoList(dev_info);
+        result
+    }
+}
+
+fn vdd_ioctl(handle: HANDLE, code: DWORD, data: &[u8]) -> Option<u32> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut in_buf = [0u8; 32];
+    let copy_len = data.len().min(in_buf.len());
+    in_buf[..copy_len].copy_from_slice(&data[..copy_len]);
+    let mut out_buf: DWORD = 0;
+    let mut transferred: DWORD = 0;
+    let event = unsafe { CreateEventW(null_mut(), TRUE, FALSE, null_mut()) };
+    if event.is_null() {
+        return None;
+    }
+    let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+    overlapped.hEvent = event;
+    let ok = unsafe {
+        let rc = DeviceIoControl(
+            handle,
+            code,
+            in_buf.as_mut_ptr() as _,
+            in_buf.len() as DWORD,
+            (&mut out_buf as *mut DWORD) as _,
+            size_of::<DWORD>() as DWORD,
+            null_mut(),
+            &mut overlapped,
+        );
+        if rc != FALSE {
+            true
+        } else if GetLastError() == ERROR_IO_PENDING {
+            WaitForSingleObject(event, 5000) == WAIT_OBJECT_0
+                && GetOverlappedResult(handle, &mut overlapped, &mut transferred, FALSE) != FALSE
+        } else {
+            false
+        }
+    };
+    unsafe {
+        CloseHandle(event);
+    }
+    ok.then_some(out_buf)
+}
+
+fn write_vdd_preset(width: u32, height: u32, hz: u32) -> ResultType<()> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let (key, _) = hklm.create_subkey(r"SOFTWARE\Parsec\vdd\0")?;
+    key.set_value("width", &width)?;
+    key.set_value("height", &height)?;
+    key.set_value("hz", &hz)?;
+    Ok(())
+}
+
+fn wide_to_string(buf: &[WCHAR]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn snapshot_physical_displays() -> Vec<SavedDisplay> {
+    let mut out = Vec::new();
+    let mut i: DWORD = 0;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+        if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+            break;
+        }
+        i += 1;
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0
+            || dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0
+        {
+            continue;
+        }
+        if wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME) {
+            continue;
+        }
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        let ok = unsafe {
+            EnumDisplaySettingsExW(dd.DeviceName.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm, 0)
+                != FALSE
+                || EnumDisplaySettingsExW(
+                    dd.DeviceName.as_ptr(),
+                    ENUM_REGISTRY_SETTINGS,
+                    &mut dm,
+                    0,
+                ) != FALSE
+        };
+        if !ok {
+            continue;
+        }
+        out.push(SavedDisplay {
+            name: dd.DeviceName,
+            dm,
+            primary: (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0,
+        });
+    }
+    out
+}
+
+fn wait_for_vdd_display(timeout: Duration) -> Option<[WCHAR; 32]> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let mut i: DWORD = 0;
+        loop {
+            let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+            dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+            if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+                break;
+            }
+            i += 1;
+            if dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0 {
+                continue;
+            }
+            if dd.StateFlags & DISPLAY_DEVICE_ACTIVE != 0
+                && wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME)
+            {
+                return Some(dd.DeviceName);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn find_best_vdd_mode(vdd_name: &[WCHAR; 32], width: u32, height: u32, target_hz: u32) -> DEVMODEW {
+    let mut best: Option<DEVMODEW> = None;
+    let mut mode_num: DWORD = 0;
+    loop {
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if unsafe { EnumDisplaySettingsExW(vdd_name.as_ptr(), mode_num, &mut dm, 0) } == FALSE {
+            break;
+        }
+        mode_num += 1;
+        if dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+            let replace = match &best {
+                None => true,
+                Some(prev) => {
+                    let prev_ok = prev.dmDisplayFrequency <= target_hz;
+                    let cur_ok = dm.dmDisplayFrequency <= target_hz;
+                    (cur_ok && !prev_ok)
+                        || (cur_ok == prev_ok && dm.dmDisplayFrequency > prev.dmDisplayFrequency)
+                }
+            };
+            if replace {
+                best = Some(dm);
+            }
+        }
+    }
+    best.unwrap_or_else(|| {
+        let mut dm: DEVMODEW = unsafe { zeroed() };
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        unsafe {
+            EnumDisplaySettingsExW(vdd_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm, 0);
+        }
+        dm.dmPelsWidth = width;
+        dm.dmPelsHeight = height;
+        dm.dmDisplayFrequency = target_hz;
+        dm
+    })
+}
+
+fn switch_to_vdd_only(
+    vdd_name: &[WCHAR; 32],
+    width: u32,
+    height: u32,
+    target_hz: u32,
+    physical: &[SavedDisplay],
+) -> ResultType<u32> {
+    let mut vdd_dm = find_best_vdd_mode(vdd_name, width, height, target_hz);
+    let applied_hz = vdd_dm.dmDisplayFrequency;
+    unsafe {
+        vdd_dm.u1.s2_mut().dmPosition.x = 0;
+        vdd_dm.u1.s2_mut().dmPosition.y = 0;
+        vdd_dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        // Apply dynamically without CDS_UPDATEREGISTRY (CDS_NORESET without
+        // CDS_UPDATEREGISTRY is rejected by Windows with DISP_CHANGE_BADFLAGS = -4).
+        let rc = ChangeDisplaySettingsExW(
+            vdd_name.as_ptr(),
+            &mut vdd_dm,
+            NULL as _,
+            CDS_SET_PRIMARY,
+            null_mut(),
+        );
+        if rc != DISP_CHANGE_SUCCESSFUL {
+            bail!("Failed to stage Parsec VDD primary display: rc={rc}");
+        }
+        for disp in physical {
+            let mut detach: DEVMODEW = zeroed();
+            detach.dmSize = size_of::<DEVMODEW>() as u16;
+            detach.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            let _ = ChangeDisplaySettingsExW(
+                disp.name.as_ptr(),
+                &mut detach,
+                NULL as _,
+                0,
+                null_mut(),
+            );
+        }
+    }
+    Ok(applied_hz)
+}
+
+fn has_active_physical_display() -> bool {
+    let mut i: DWORD = 0;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+        if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+            break;
+        }
+        i += 1;
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0
+            || dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0
+        {
+            continue;
+        }
+        if !wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn probe_physical_dxgi_alive() -> bool {
+    use scrap::TraitCapturer;
+
+    let Ok(displays) = crate::display_service::try_get_displays() else {
+        return false;
+    };
+    let mut physical_names = Vec::new();
+    let mut i: DWORD = 0;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+        if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+            break;
+        }
+        i += 1;
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE != 0
+            && dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER == 0
+            && !wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME)
+        {
+            physical_names.push(wide_to_string(&dd.DeviceName));
+        }
+    }
+    for display in displays {
+        if !physical_names.iter().any(|name| name == &display.name()) {
+            continue;
+        }
+        if let Ok(mut capturer) = scrap::Capturer::new(display) {
+            if !capturer.is_gdi() && capturer.probe_frame().is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn snapshot_display_config() -> Option<SavedDisplayConfig> {
+    unsafe {
+        let mut path_count: DWORD = 0;
+        let mut mode_count: DWORD = 0;
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) != 0
+            || path_count == 0
+        {
+            return None;
+        }
+        let mut paths = vec![zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
+        let mut modes = vec![zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
+        let rc = QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            null_mut(),
+        );
+        if rc != 0 {
+            return None;
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        Some(SavedDisplayConfig { paths, modes })
+    }
+}
+
+fn is_physical_output_technology(tech: u32) -> bool {
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST: u32 = 15;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL: u32 = 17;
+    tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER
+        && tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+        && tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST
+        && tech != DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+}
+
+fn has_new_physical_target(
+    initial: &HashSet<PhysicalTargetId>,
+    current: &HashSet<PhysicalTargetId>,
+) -> bool {
+    current.iter().any(|t| !initial.contains(t))
+}
+
+fn query_available_physical_targets() -> HashSet<PhysicalTargetId> {
+    let mut out = HashSet::new();
+    unsafe {
+        let mut path_count: DWORD = 0;
+        let mut mode_count: DWORD = 0;
+        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut path_count, &mut mode_count) != 0
+            || path_count == 0
+        {
+            return out;
+        }
+        let mut paths = vec![zeroed::<DISPLAYCONFIG_PATH_INFO>(); path_count as usize];
+        let mut modes = vec![zeroed::<DISPLAYCONFIG_MODE_INFO>(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            null_mut(),
+        ) != 0
+        {
+            return out;
+        }
+        for path in paths.into_iter().take(path_count as usize) {
+            if path.targetInfo.targetAvailable != FALSE
+                && is_physical_output_technology(path.targetInfo.outputTechnology)
+            {
+                out.insert((
+                    path.targetInfo.adapterId.HighPart,
+                    path.targetInfo.adapterId.LowPart,
+                    path.targetInfo.id,
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn wake_physical_monitor() {
+    unsafe {
+        SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        let mut result: usize = 0;
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            SC_MONITORPOWER,
+            -1,
+            SMTO_ABORTIFHUNG,
+            500,
+            &mut result,
+        );
+    }
+}
+
+fn restore_physical_displays(
+    saved_config: Option<&SavedDisplayConfig>,
+    physical: &[SavedDisplay],
+) {
+    // 1. Atomic CCD restore: re-attaches detached monitors in a single kernel commit
+    //    without ever dropping to 0 active displays.
+    if let Some(cfg) = saved_config {
+        if !cfg.paths.is_empty() {
+            let rc = unsafe {
+                SetDisplayConfig(
+                    cfg.paths.len() as DWORD,
+                    cfg.paths.as_ptr(),
+                    cfg.modes.len() as DWORD,
+                    cfg.modes.as_ptr(),
+                    SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+                )
+            };
+            if rc == 0 && has_active_physical_display() {
+                return;
+            }
+            log::warn!(
+                "SetDisplayConfig saved-topology restore returned rc={rc} (physical_active={})",
+                has_active_physical_display()
+            );
+        }
+    }
+
+    // 2. Fallback: ChangeDisplaySettingsExW requires CDS_UPDATEREGISTRY | CDS_NORESET
+    //    followed by a NULL commit to re-attach a detached display.
+    if !physical.is_empty() {
+        unsafe {
+            for disp in physical {
+                let mut dm = disp.dm;
+                dm.dmFields |= DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+                if disp.primary {
+                    flags |= CDS_SET_PRIMARY;
+                }
+                let rc = ChangeDisplaySettingsExW(
+                    disp.name.as_ptr(),
+                    &mut dm,
+                    NULL as _,
+                    flags,
+                    null_mut(),
+                );
+                if rc != DISP_CHANGE_SUCCESSFUL {
+                    log::warn!("ChangeDisplaySettingsExW restore stage failed: rc={rc}");
+                }
+            }
+            let commit_rc =
+                ChangeDisplaySettingsExW(null_mut(), null_mut(), NULL as _, 0, null_mut());
+            if commit_rc != DISP_CHANGE_SUCCESSFUL {
+                log::warn!("ChangeDisplaySettingsExW restore commit failed: rc={commit_rc}");
+            }
+        }
+    }
+
+    // 3. Last-resort topology restore: include EXTERNAL (desktop HDMI/DP monitors)
+    //    and USE_DATABASE_CURRENT, even if `physical` was empty when monitor was off.
+    if !has_active_physical_display()
+        && (!physical.is_empty() || !query_available_physical_targets().is_empty())
+    {
+        for flags in [
+            SDC_APPLY | SDC_TOPOLOGY_EXTERNAL | SDC_ALLOW_CHANGES,
+            SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES,
+            SDC_APPLY | SDC_USE_DATABASE_CURRENT | SDC_ALLOW_CHANGES,
+            SDC_APPLY | SDC_TOPOLOGY_INTERNAL | SDC_ALLOW_CHANGES,
+        ] {
+            let rc = unsafe { SetDisplayConfig(0, null_mut(), 0, null_mut(), flags) };
+            if rc == 0 && has_active_physical_display() {
+                break;
+            }
+        }
+    }
+}
+
+fn find_running_wallpaper_engine_exe() -> Option<String> {
+    use hbb_common::sysinfo::System;
+
+    let mut sys = System::new();
+    sys.refresh_processes();
+    for (_, p) in sys.processes() {
+        let name = p.name().to_ascii_lowercase();
+        if name == "wallpaper64.exe" || name == "wallpaper32.exe" {
+            let exe = p.exe();
+            if !exe.as_os_str().is_empty() {
+                return Some(exe.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn spawn_wallpaper_refresh() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    thread::spawn(|| {
+        // Wait for physical display topology to settle before refreshing Wallpaper Engine
+        // so it attaches to an active WorkerW instead of a 0-display transition state.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !has_active_physical_display() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(150));
+        }
+        thread::sleep(Duration::from_millis(500));
+        if let Some(exe) = find_running_wallpaper_engine_exe() {
+            let _ = std::process::Command::new(&exe)
+                .args(["-control", "play"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            log::info!("Triggered Wallpaper Engine play refresh after physical display restore");
+            return;
+        }
+        let mut buf = [0u16; 512];
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETDESKWALLPAPER,
+                buf.len() as u32,
+                buf.as_mut_ptr() as _,
+                0,
+            ) != FALSE
+        };
+        if ok && buf[0] != 0 {
+            unsafe {
+                SystemParametersInfoW(
+                    SPI_SETDESKWALLPAPER,
+                    0,
+                    buf.as_mut_ptr() as _,
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampled_pixel_hash_distinguishes_static_and_changing_frames() {
+        let frame_a = vec![0x42u8; 4096];
+        let frame_b = frame_a.clone();
+        assert_eq!(sampled_pixel_hash(&frame_a), sampled_pixel_hash(&frame_b));
+
+        let mut frame_c = frame_a.clone();
+        frame_c[1024] = 0x99;
+        assert_ne!(sampled_pixel_hash(&frame_a), sampled_pixel_hash(&frame_c));
+    }
+
+    #[test]
+    fn physical_target_detection_ignores_virtual_and_catches_hotplug() {
+        // HDMI (5) and DisplayPort (10) are physical; INDIRECT_WIRED (16) and OTHER are virtual.
+        assert!(is_physical_output_technology(5));
+        assert!(is_physical_output_technology(10));
+        assert!(!is_physical_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+        ));
+        assert!(!is_physical_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER
+        ));
+
+        let initial = HashSet::new();
+        let mut after_power_on = HashSet::new();
+        after_power_on.insert((0, 0xD7B1, 264));
+        assert!(has_new_physical_target(&initial, &after_power_on));
+        assert!(!has_new_physical_target(&after_power_on, &after_power_on));
+    }
+}

@@ -1,0 +1,22 @@
+services:
+  zeroframe-postgres:
+    image: postgres:16-alpine
+    container_name: zeroframe-postgres
+    restart: unless-stopped
+    mem_limit: 192m
+    environment:
+      POSTGRES_DB: zeroframe_db
+      POSTGRES_USER: ${ZF_PG_USER:-zeroframe}
+      POSTGRES_PASSWORD: ${ZF_PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
+      TZ: Asia/Shanghai
+    # 独立宿主机端口 5433，避免与宿主机已有 PostgreSQL (5432) 冲突
+    ports:
+      - "${ZF_PG_BIND:-127.0.0.1}:${ZF_PG_PORT:-5433}:5432"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ZF_PG_USER:-zeroframe} -d zeroframe_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 15

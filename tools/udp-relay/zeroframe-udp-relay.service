@@ -1,0 +1,17 @@
+[Unit]
+Description=ZeroFrame QUIC transport for the existing relay
+After=network-online.target rustdesk-hbbr.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/zeroframe-udp-relay.conf
+ExecStart=/usr/local/bin/zeroframe-udp-relay -key /var/lib/rustdesk-server/id_ed25519 -upstream ${ZEROFRAME_RELAY_UPSTREAM}
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

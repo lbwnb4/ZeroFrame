@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">零帧远控</string>
+    <string name="remote_input_name">零帧远控输入服务</string>
+    <string name="accessibility_service_description">仅在共享屏幕时，允许已获授权的设备控制这部手机。</string>
+    <string name="foreground_service_special_use_subtype">保持已授权的远程访问服务可用。</string>
+</resources>
