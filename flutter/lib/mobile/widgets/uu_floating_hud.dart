@@ -3,9 +3,11 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:get/get.dart';
 
 class UuFloatingHud extends StatefulWidget {
   final FFI ffi;
@@ -270,14 +272,40 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
     );
   }
 
+  String? _preferredPrivacyImplKey(PeerInfo pi) {
+    final impls = pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl]
+        as List<dynamic>?;
+    if (impls == null || impls.isEmpty) {
+      return pi.platform == kPeerPlatformWindows
+          ? kPrivacyModeImplExcludeFromCapture
+          : null;
+    }
+    for (final entry in impls) {
+      if (entry is List && entry.isNotEmpty) {
+        final k = entry[0].toString();
+        if (k == kPrivacyModeImplExcludeFromCapture) return k;
+      }
+    }
+    final first = impls.first;
+    if (first is List && first.isNotEmpty) return first[0].toString();
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
     final isLandscape = media.size.width > media.size.height;
     final pi = widget.ffi.ffiModel.pi;
-    final displays = pi.getCurDisplays();
+    final displays = pi.displays;
     final peerTitle = pi.hostname.isNotEmpty ? pi.hostname : widget.peerId;
     final maxHeight = media.size.height * (isLandscape ? 0.86 : 0.72);
+    final privacyModeState = PrivacyModeState.find(widget.peerId);
+    final supportsVirtualDisplay = !widget.ffi.ffiModel.viewOnly &&
+        pi.platform == kPeerPlatformWindows &&
+        (pi.isAmyuniIdd || pi.isRustDeskIdd);
+    final virtualDisplayCount = pi.isAmyuniIdd
+        ? pi.amyuniVirtualDisplayCount
+        : pi.RustDeskVirtualDisplays.length;
 
     return Container(
       constraints: BoxConstraints(maxHeight: maxHeight),
@@ -348,29 +376,82 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     _buildQuickActionGrid(isLandscape),
-                    if (displays.length > 1) ...[
+                    if (displays.length > 1 || supportsVirtualDisplay) ...[
                       const SizedBox(height: 14),
-                      _sectionLabel('多屏切换'),
-                      const SizedBox(height: 8),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (var i = 0; i < displays.length; i++)
-                            _pill(
-                              label: '屏幕 ${i + 1}',
-                              selected: pi.currentDisplay == i,
-                              onTap: () {
-                                bind.sessionSwitchDisplay(
-                                  isDesktop: false,
-                                  sessionId: _sessionId,
-                                  value: Int32List.fromList([i]),
-                                );
-                                Navigator.of(context).pop();
-                              },
-                            ),
-                        ],
+                      _sectionLabel(
+                        supportsVirtualDisplay && virtualDisplayCount > 0
+                            ? '多屏与虚拟屏（已开 $virtualDisplayCount 块虚拟屏）'
+                            : '多屏与虚拟屏',
                       ),
+                      const SizedBox(height: 8),
+                      Obx(() {
+                        final inPrivacy = privacyModeState.isNotEmpty;
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            if (displays.length > 1) ...[
+                              _pill(
+                                label: '全部屏幕',
+                                selected: pi.currentDisplay == kAllDisplayValue,
+                                onTap: () {
+                                  bind.sessionSwitchDisplay(
+                                    isDesktop: false,
+                                    sessionId: _sessionId,
+                                    value:
+                                        Int32List.fromList([kAllDisplayValue]),
+                                  );
+                                  Navigator.of(context).pop();
+                                },
+                              ),
+                              for (var i = 0; i < displays.length; i++)
+                                _pill(
+                                  label: '屏幕 ${i + 1}',
+                                  selected: pi.currentDisplay == i,
+                                  onTap: () {
+                                    bind.sessionSwitchDisplay(
+                                      isDesktop: false,
+                                      sessionId: _sessionId,
+                                      value: Int32List.fromList([i]),
+                                    );
+                                    Navigator.of(context).pop();
+                                  },
+                                ),
+                            ],
+                            if (supportsVirtualDisplay) ...[
+                              _pill(
+                                label: '+ 新增虚拟屏',
+                                selected: false,
+                                onTap: (!inPrivacy && virtualDisplayCount < 4)
+                                    ? () {
+                                        bind.sessionToggleVirtualDisplay(
+                                          sessionId: _sessionId,
+                                          index: 0,
+                                          on: true,
+                                        );
+                                        showToast('正在新增虚拟显示器（1080p）...');
+                                      }
+                                    : null,
+                              ),
+                              if (virtualDisplayCount > 0)
+                                _pill(
+                                  label: '清理虚拟屏',
+                                  selected: false,
+                                  onTap: !inPrivacy
+                                      ? () {
+                                          bind.sessionToggleVirtualDisplay(
+                                            sessionId: _sessionId,
+                                            index: kAllVirtualDisplay,
+                                            on: false,
+                                          );
+                                          showToast('正在清理全部虚拟显示器...');
+                                        }
+                                      : null,
+                                ),
+                            ],
+                          ],
+                        );
+                      }),
                     ],
                     const SizedBox(height: 14),
                     _sectionLabel('帧率 (FPS)'),
@@ -502,7 +583,16 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
   Widget _buildQuickActionGrid(bool isLandscape) {
     final canKeyboard =
         !widget.ffi.ffiModel.viewOnly && widget.ffi.ffiModel.keyboard;
-    final items = <Widget>[
+    final pi = widget.ffi.ffiModel.pi;
+    final privacyModeState = PrivacyModeState.find(widget.peerId);
+    final privacyImplKey = _preferredPrivacyImplKey(pi);
+    final canPrivacyMode = !widget.ffi.ffiModel.viewOnly &&
+        privacyImplKey != null &&
+        (widget.ffi.ffiModel.permissions['privacy_mode'] != false ||
+            privacyModeState.isNotEmpty);
+    return Obx(() {
+      final isPrivacyOn = privacyModeState.isNotEmpty;
+      final items = <Widget>[
       if (canKeyboard)
         _actionTile(
           icon: Icons.keyboard_alt_rounded,
@@ -522,6 +612,26 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
             if (mounted && ModalRoute.of(context)?.isCurrent == true) {
               Navigator.of(context).pop();
             }
+          },
+        ),
+      if (canPrivacyMode)
+        _actionTile(
+          icon: isPrivacyOn
+              ? Icons.visibility_off_rounded
+              : Icons.privacy_tip_outlined,
+          label: isPrivacyOn ? '关闭隐私屏' : '隐私屏',
+          active: isPrivacyOn,
+          onTap: () {
+            final turningOn = !isPrivacyOn;
+            final key = turningOn ? privacyImplKey : privacyModeState.value;
+            bind.sessionTogglePrivacyMode(
+              sessionId: _sessionId,
+              implKey: key,
+              on: turningOn,
+            );
+            showToast(turningOn
+                ? '正在开启隐私屏（被控端黑屏并锁定本地键鼠）'
+                : '正在关闭隐私屏...');
           },
         ),
       _actionTile(
@@ -570,6 +680,7 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
       childAspectRatio: isLandscape ? 1.55 : 1.25,
       children: items,
     );
+    });
   }
 
   Widget _actionTile({

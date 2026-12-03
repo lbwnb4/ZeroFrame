@@ -44,7 +44,15 @@ pub fn plug_in_headless() -> ResultType<()> {
 
 pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::new();
-    if !crate::platform::windows::is_self_service_running() {
+    if crate::platform::parsec_vdd::is_available() {
+        map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL_AMYUNI));
+        let c = crate::platform::parsec_vdd::extra_display_count();
+        if c > 0 {
+            map.insert("amyuni_virtual_displays".into(), serde_json::json!(c));
+        }
+        return map;
+    }
+    if !crate::platform::is_installed() || !crate::platform::windows::is_self_service_running() {
         return map;
     }
     map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL));

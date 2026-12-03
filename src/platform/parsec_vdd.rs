@@ -4,8 +4,8 @@ use std::{
     mem::{size_of, zeroed},
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -70,6 +70,7 @@ const VDD_IOCTL_UPDATE: DWORD = 0x0022_a00c;
 const VDD_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 const VDD_ENUM_TIMEOUT: Duration = Duration::from_secs(3);
 const VDD_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+pub const MAX_EXTRA_VIRTUAL_DISPLAYS: usize = 4;
 
 #[link(name = "user32")]
 extern "system" {
@@ -124,6 +125,211 @@ lazy_static::lazy_static! {
     static ref GLOBAL_VDD_SESSION: Mutex<Option<ParsecVddSession>> = Mutex::new(None);
     static ref LAST_VDD_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
     static ref LAST_LOCAL_USER_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
+    static ref EXTRA_VDD_TX: Mutex<Option<mpsc::Sender<ExtraVddCmd>>> = Mutex::new(None);
+}
+
+static EXTRA_VDD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+enum ExtraVddCmd {
+    Add {
+        width: u32,
+        height: u32,
+        hz: u32,
+        reply: mpsc::Sender<ResultType<usize>>,
+    },
+    RemoveOne {
+        reply: mpsc::Sender<ResultType<usize>>,
+    },
+    RemoveAll {
+        reply: mpsc::Sender<ResultType<usize>>,
+    },
+}
+
+fn validate_extra_add_count(current: usize) -> ResultType<()> {
+    if current >= MAX_EXTRA_VIRTUAL_DISPLAYS {
+        bail!(
+            "Up to {} virtual displays can be added at the same time",
+            MAX_EXTRA_VIRTUAL_DISPLAYS
+        );
+    }
+    Ok(())
+}
+
+pub fn extra_display_count() -> usize {
+    EXTRA_VDD_COUNT.load(Ordering::Relaxed)
+}
+
+fn ensure_extra_vdd_worker() -> ResultType<mpsc::Sender<ExtraVddCmd>> {
+    let mut guard = EXTRA_VDD_TX.lock().unwrap();
+    if let Some(tx) = guard.as_ref() {
+        return Ok(tx.clone());
+    }
+    let Some(handle) = open_device_handle() else {
+        bail!("Parsec Virtual Display driver is not installed or unavailable");
+    };
+    let (tx, rx) = mpsc::channel::<ExtraVddCmd>();
+    let handle_raw = handle as usize;
+    thread::spawn(move || {
+        let h = handle_raw as HANDLE;
+        let mut indices: Vec<u32> = Vec::new();
+        loop {
+            match rx.recv_timeout(VDD_HEARTBEAT_INTERVAL) {
+                Ok(ExtraVddCmd::Add {
+                    width,
+                    height,
+                    hz,
+                    reply,
+                }) => {
+                    let res = (|| -> ResultType<usize> {
+                        validate_extra_add_count(indices.len())?;
+                        let w = width.max(640);
+                        let h_px = height.max(480);
+                        let refresh = hz.clamp(60, 240);
+                        if let Err(err) = write_vdd_preset(w, h_px, refresh) {
+                            log::warn!("Failed to write Parsec VDD preset for extra display: {err}");
+                        }
+                        let Some(idx) = vdd_ioctl(h, VDD_IOCTL_ADD, &[]) else {
+                            bail!("Parsec VDD_IOCTL_ADD failed");
+                        };
+                        let _ = vdd_ioctl(h, VDD_IOCTL_UPDATE, &[]);
+                        indices.push(idx);
+                        EXTRA_VDD_COUNT.store(indices.len(), Ordering::Relaxed);
+                        // Ensure Windows extends onto the newly added virtual monitor while keeping physical displays active.
+                        thread::sleep(Duration::from_millis(250));
+                        let extend_rc = unsafe {
+                            SetDisplayConfig(
+                                0,
+                                null_mut(),
+                                0,
+                                null_mut(),
+                                SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES,
+                            )
+                        };
+                        log::info!(
+                            "Parsec VDD added extra virtual display: index={} total={} extend_rc={}",
+                            idx,
+                            indices.len(),
+                            extend_rc
+                        );
+                        Ok(indices.len())
+                    })();
+                    let _ = reply.send(res);
+                }
+                Ok(ExtraVddCmd::RemoveOne { reply }) => {
+                    if let Some(idx) = indices.pop() {
+                        let idx_be = (idx as u16).to_be_bytes();
+                        let _ = vdd_ioctl(h, VDD_IOCTL_REMOVE, &idx_be);
+                        let _ = vdd_ioctl(h, VDD_IOCTL_UPDATE, &[]);
+                        log::info!(
+                            "Parsec VDD removed extra virtual display: index={} remaining={}",
+                            idx,
+                            indices.len()
+                        );
+                    }
+                    EXTRA_VDD_COUNT.store(indices.len(), Ordering::Relaxed);
+                    let remaining = indices.len();
+                    let _ = reply.send(Ok(remaining));
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                Ok(ExtraVddCmd::RemoveAll { reply }) => {
+                    for idx in indices.drain(..) {
+                        let idx_be = (idx as u16).to_be_bytes();
+                        let _ = vdd_ioctl(h, VDD_IOCTL_REMOVE, &idx_be);
+                    }
+                    let _ = vdd_ioctl(h, VDD_IOCTL_UPDATE, &[]);
+                    EXTRA_VDD_COUNT.store(0, Ordering::Relaxed);
+                    log::info!("Parsec VDD removed all extra virtual displays");
+                    let _ = reply.send(Ok(0));
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !indices.is_empty() {
+                        let _ = vdd_ioctl(h, VDD_IOCTL_UPDATE, &[]);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    for idx in indices.drain(..) {
+                        let idx_be = (idx as u16).to_be_bytes();
+                        let _ = vdd_ioctl(h, VDD_IOCTL_REMOVE, &idx_be);
+                    }
+                    EXTRA_VDD_COUNT.store(0, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        unsafe {
+            CloseHandle(h);
+        }
+        let mut g = EXTRA_VDD_TX.lock().unwrap();
+        *g = None;
+    });
+    *guard = Some(tx.clone());
+    Ok(tx)
+}
+
+pub fn add_extra_display(width: u32, height: u32, hz: u32) -> ResultType<usize> {
+    let tx = ensure_extra_vdd_worker()?;
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx
+        .send(ExtraVddCmd::Add {
+            width,
+            height,
+            hz,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        *EXTRA_VDD_TX.lock().unwrap() = None;
+        let tx2 = ensure_extra_vdd_worker()?;
+        let (reply_tx2, reply_rx2) = mpsc::channel();
+        tx2.send(ExtraVddCmd::Add {
+            width,
+            height,
+            hz,
+            reply: reply_tx2,
+        })
+        .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD worker unavailable: {e}"))?;
+        return reply_rx2
+            .recv_timeout(Duration::from_secs(6))
+            .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD add timeout: {e}"))?;
+    }
+    reply_rx
+        .recv_timeout(Duration::from_secs(6))
+        .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD add timeout: {e}"))?
+}
+
+pub fn remove_one_extra_display() -> ResultType<usize> {
+    let tx = { EXTRA_VDD_TX.lock().unwrap().clone() };
+    let Some(tx) = tx else {
+        EXTRA_VDD_COUNT.store(0, Ordering::Relaxed);
+        return Ok(0);
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send(ExtraVddCmd::RemoveOne { reply: reply_tx }).is_err() {
+        *EXTRA_VDD_TX.lock().unwrap() = None;
+        EXTRA_VDD_COUNT.store(0, Ordering::Relaxed);
+        return Ok(0);
+    }
+    reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD remove timeout: {e}"))?
+}
+
+pub fn remove_all_extra_displays() {
+    let tx = { EXTRA_VDD_TX.lock().unwrap().clone() };
+    let Some(tx) = tx else {
+        EXTRA_VDD_COUNT.store(0, Ordering::Relaxed);
+        return;
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send(ExtraVddCmd::RemoveAll { reply: reply_tx }).is_ok() {
+        let _ = reply_rx.recv_timeout(Duration::from_secs(5));
+    } else {
+        *EXTRA_VDD_TX.lock().unwrap() = None;
+        EXTRA_VDD_COUNT.store(0, Ordering::Relaxed);
+    }
 }
 
 pub fn notify_local_user_activity() {
@@ -995,5 +1201,14 @@ mod tests {
         after_power_on.insert((0, 0xD7B1, 264));
         assert!(has_new_physical_target(&initial, &after_power_on));
         assert!(!has_new_physical_target(&after_power_on, &after_power_on));
+    }
+
+    #[test]
+    fn extra_virtual_display_count_respects_cap() {
+        for c in 0..MAX_EXTRA_VIRTUAL_DISPLAYS {
+            assert!(validate_extra_add_count(c).is_ok());
+        }
+        assert!(validate_extra_add_count(MAX_EXTRA_VIRTUAL_DISPLAYS).is_err());
+        assert!(validate_extra_add_count(MAX_EXTRA_VIRTUAL_DISPLAYS + 2).is_err());
     }
 }

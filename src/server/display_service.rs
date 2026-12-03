@@ -653,7 +653,7 @@ fn displays_to_msg(displays: Vec<DisplayInfo>) -> Message {
     pi.displays = displays.clone();
 
     #[cfg(windows)]
-    if crate::platform::is_installed() {
+    if crate::platform::is_installed() || crate::platform::parsec_vdd::is_available() {
         let m = crate::virtual_display_manager::get_platform_additions();
         pi.platform_additions = serde_json::to_string(&m).unwrap_or_default();
     }

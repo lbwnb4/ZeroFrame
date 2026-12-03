@@ -2081,7 +2081,7 @@ impl Connection {
                 "is_installed".into(),
                 json!(crate::platform::is_installed()),
             );
-            if crate::platform::is_installed() {
+            if crate::platform::is_installed() || crate::platform::parsec_vdd::is_available() {
                 platform_additions.extend(virtual_display_manager::get_platform_additions());
             }
             platform_additions.insert(
@@ -5083,6 +5083,32 @@ impl Connection {
             msg_out
         };
 
+        if crate::platform::parsec_vdd::is_available() {
+            let res = hbb_common::tokio::task::spawn_blocking(move || {
+                if t.on {
+                    crate::platform::parsec_vdd::add_extra_display(1920, 1080, 60).map(|_| ())
+                } else if t.display < 0 {
+                    crate::platform::parsec_vdd::remove_all_extra_displays();
+                    Ok(())
+                } else {
+                    crate::platform::parsec_vdd::remove_one_extra_display().map(|_| ())
+                }
+            })
+            .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::error!("Parsec VDD toggle virtual display failed: {}", e);
+                    self.send(make_msg(format!("虚拟显示器操作失败：{}", e)))
+                        .await;
+                }
+                Err(e) => {
+                    log::error!("Parsec VDD task join failed: {}", e);
+                }
+            }
+            return;
+        }
+
         if t.on {
             if !virtual_display_manager::is_virtual_display_supported() {
                 self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
@@ -7525,7 +7551,10 @@ mod raii {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();
                 #[cfg(windows)]
-                let _ = virtual_display_manager::reset_all();
+                {
+                    crate::platform::parsec_vdd::remove_all_extra_displays();
+                    let _ = virtual_display_manager::reset_all();
+                }
                 #[cfg(target_os = "linux")]
                 if self.1 == AuthConnType::Remote || self.1 == AuthConnType::ViewCamera {
                     wayland::try_close_portal_session();
