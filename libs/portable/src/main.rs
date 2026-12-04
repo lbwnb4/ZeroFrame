@@ -271,6 +271,25 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
     }
 }
 
+fn is_install_exe_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let Some(mut stem) = lower.strip_suffix(".exe") else {
+        return false;
+    };
+    stem = stem.trim_end();
+    if let Some(without_close) = stem.strip_suffix(')') {
+        if let Some((prefix, digits)) = without_close.rsplit_once('(') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                stem = prefix.trim_end();
+            }
+        }
+    }
+    if stem.ends_with("no-install") || stem.ends_with("noinstall") {
+        return false;
+    }
+    stem.ends_with("install")
+}
+
 fn main() -> Result<(), String> {
     let mut args = Vec::new();
     let mut arg_exe = Default::default();
@@ -283,7 +302,7 @@ fn main() -> Result<(), String> {
         }
         i += 1;
     }
-    let click_setup = args.is_empty() && arg_exe.to_lowercase().ends_with("install.exe");
+    let click_setup = args.is_empty() && is_install_exe_name(&arg_exe);
     #[cfg(windows)]
     let quick_support = args.is_empty() && win::is_quick_support_exe(&arg_exe);
     #[cfg(not(windows))]
@@ -400,5 +419,16 @@ mod meta_tests {
         assert_eq!(resolve_within(base, "C:\\Windows\\System32\\x.dll"), None);
         assert_eq!(resolve_within(base, "."), None);
         assert_eq!(resolve_within(base, ""), None);
+    }
+
+    #[test]
+    fn install_exe_name_handles_browser_duplicate_suffix() {
+        assert!(is_install_exe_name("ZeroFrame-install.exe"));
+        assert!(is_install_exe_name("ZeroFrame-v1.1.1-install.exe"));
+        assert!(is_install_exe_name("C:\\Downloads\\ZeroFrame-install (1).exe"));
+        assert!(is_install_exe_name("ZeroFrame-v1.1.1-install (2).exe"));
+        assert!(!is_install_exe_name("ZeroFrame-portable.exe"));
+        assert!(!is_install_exe_name("ZeroFrame-no-install.exe"));
+        assert!(!is_install_exe_name("ZeroFrame-no-install (1).exe"));
     }
 }

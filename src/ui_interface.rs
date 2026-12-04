@@ -615,6 +615,11 @@ pub fn is_installed_lower_version() -> bool {
     return false;
     #[cfg(windows)]
     {
+        let installed_ver = crate::platform::windows::get_reg("DisplayVersion");
+        let cur_ver = crate::common::get_product_version();
+        if !installed_ver.is_empty() && installed_ver != cur_ver {
+            return true;
+        }
         let b = crate::platform::windows::get_reg("BuildDate");
         return crate::BUILD_DATE.cmp(&b).is_gt();
     }
@@ -827,7 +832,7 @@ pub fn get_new_version() -> String {
 
 #[inline]
 pub fn get_version() -> String {
-    crate::VERSION.to_owned()
+    crate::common::get_product_version().to_owned()
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]

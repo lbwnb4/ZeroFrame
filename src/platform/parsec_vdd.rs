@@ -159,6 +159,44 @@ pub fn extra_display_count() -> usize {
     EXTRA_VDD_COUNT.load(Ordering::Relaxed)
 }
 
+pub fn should_activate_screen_off_vdd(
+    extra_vdd_count: usize,
+    is_vdd_display: bool,
+    gdi_pixels_changing: bool,
+    dxgi_delivered_after_gdi: bool,
+) -> bool {
+    extra_vdd_count == 0
+        && !is_vdd_display
+        && gdi_pixels_changing
+        && !dxgi_delivered_after_gdi
+}
+
+pub fn is_display_parsec_vdd(display_idx: usize) -> bool {
+    let Ok(displays) = crate::display_service::try_get_displays() else {
+        return false;
+    };
+    let Some(target) = displays.get(display_idx) else {
+        return false;
+    };
+    let target_name = target.name();
+    let mut i: DWORD = 0;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+        if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+            break;
+        }
+        i += 1;
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE != 0
+            && wide_to_string(&dd.DeviceName) == target_name
+            && wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn ensure_extra_vdd_worker() -> ResultType<mpsc::Sender<ExtraVddCmd>> {
     let mut guard = EXTRA_VDD_TX.lock().unwrap();
     if let Some(tx) = guard.as_ref() {
@@ -361,6 +399,9 @@ pub fn is_global_active() -> bool {
 }
 
 pub fn activate_global(target_width: u32, target_height: u32, min_hz: u32) -> ResultType<bool> {
+    if extra_display_count() > 0 {
+        return Ok(false);
+    }
     if LAST_VDD_FAILURE
         .lock()
         .unwrap()
@@ -1210,5 +1251,19 @@ mod tests {
         }
         assert!(validate_extra_add_count(MAX_EXTRA_VIRTUAL_DISPLAYS).is_err());
         assert!(validate_extra_add_count(MAX_EXTRA_VIRTUAL_DISPLAYS + 2).is_err());
+    }
+
+    #[test]
+    fn screen_off_vdd_guard_blocks_live_or_extra_vdd_displays() {
+        // Real monitor-off: no extra VDD, physical display, GDI pixels moving, DXGI still dead.
+        assert!(should_activate_screen_off_vdd(0, false, true, false));
+        // Live physical monitor that was static before GDI check: DXGI delivers once pixels move.
+        assert!(!should_activate_screen_off_vdd(0, false, true, true));
+        // Static screen with no pixel change at all.
+        assert!(!should_activate_screen_off_vdd(0, false, false, false));
+        // User has extra virtual display(s) active — never detach physical monitor.
+        assert!(!should_activate_screen_off_vdd(1, false, true, false));
+        // Already capturing a Parsec VDD display — never trigger screen-off VDD switch.
+        assert!(!should_activate_screen_off_vdd(0, true, true, false));
     }
 }

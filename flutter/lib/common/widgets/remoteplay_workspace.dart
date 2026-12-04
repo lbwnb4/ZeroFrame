@@ -2998,10 +2998,11 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                 ),
               if (widget.desktop &&
                   !bind.isDisableInstallation() &&
-                  !bind.mainIsInstalled())
+                  (!bind.mainIsInstalled() ||
+                      bind.mainIsInstalledLowerVersion()))
                 ListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('安装到电脑'),
+                  title: Text(bind.mainIsInstalled() ? '更新已安装版本' : '安装到电脑'),
                   trailing: const Icon(Icons.install_desktop_outlined),
                   onTap: bind.mainGotoInstall,
                 ),

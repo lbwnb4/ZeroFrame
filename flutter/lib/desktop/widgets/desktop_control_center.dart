@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
@@ -232,10 +231,19 @@ class _DesktopControlCenterPanelState
     return null;
   }
 
+  int _primaryDisplayIndex(PeerInfo curPi) {
+    final originIdx = curPi.displays.indexWhere((d) => d.x == 0 && d.y == 0);
+    if (originIdx >= 0) return originIdx;
+    if (curPi.primaryDisplay >= 0 &&
+        curPi.primaryDisplay < curPi.displays.length) {
+      return curPi.primaryDisplay;
+    }
+    return 0;
+  }
+
   @override
   Widget build(BuildContext context) {
     final pi = widget.ffi.ffiModel.pi;
-    final displays = pi.displays;
     final peerTitle = pi.hostname.isNotEmpty ? pi.hostname : widget.peerId;
     final recordingModel = widget.ffi.recordingModel;
     final canRecord = recordingModel.start ||
@@ -246,12 +254,6 @@ class _DesktopControlCenterPanelState
         privacyImplKey != null &&
         (widget.ffi.ffiModel.permissions['privacy_mode'] != false ||
             privacyModeState.isNotEmpty);
-    final supportsVirtualDisplay = !widget.ffi.ffiModel.viewOnly &&
-        pi.platform == kPeerPlatformWindows &&
-        (pi.isAmyuniIdd || pi.isRustDeskIdd);
-    final virtualDisplayCount = pi.isAmyuniIdd
-        ? pi.amyuniVirtualDisplayCount
-        : pi.RustDeskVirtualDisplays.length;
 
     return Container(
       width: 460,
@@ -445,94 +447,131 @@ class _DesktopControlCenterPanelState
                       );
                     }),
                   ),
-                  if (displays.length > 1 || supportsVirtualDisplay) ...[
-                    const SizedBox(height: 14),
-                    _sectionLabel(
-                      supportsVirtualDisplay && virtualDisplayCount > 0
-                          ? '多屏与虚拟屏（已开 $virtualDisplayCount 块虚拟屏）'
-                          : '多屏与虚拟屏',
-                    ),
-                    const SizedBox(height: 8),
-                    Obx(() {
-                      final inPrivacy = privacyModeState.isNotEmpty;
-                      return Wrap(
-                        spacing: 7,
-                        runSpacing: 7,
+                  AnimatedBuilder(
+                    animation: widget.ffi.ffiModel,
+                    builder: (_, __) {
+                      final curPi = widget.ffi.ffiModel.pi;
+                      final curDisplays = curPi.displays;
+                      final primaryIdx = _primaryDisplayIndex(curPi);
+                      final curSupportsVdd = !widget.ffi.ffiModel.viewOnly &&
+                          curPi.platform == kPeerPlatformWindows &&
+                          (curPi.isAmyuniIdd || curPi.isRustDeskIdd);
+                      final curVddCount = curPi.isAmyuniIdd
+                          ? curPi.amyuniVirtualDisplayCount
+                          : curPi.RustDeskVirtualDisplays.length;
+                      if (curDisplays.length <= 1 && !curSupportsVdd) {
+                        return const SizedBox.shrink();
+                      }
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          if (displays.length > 1) ...[
-                            _pill(
-                              label: '全部屏幕',
-                              selected: pi.currentDisplay == kAllDisplayValue,
-                              onTap: () {
-                                bind.sessionSwitchDisplay(
-                                  isDesktop: true,
-                                  sessionId: _sessionId,
-                                  value: Int32List.fromList([kAllDisplayValue]),
-                                );
-                                widget.onClose();
-                              },
-                            ),
-                            for (var i = 0; i < displays.length; i++)
-                              _pill(
-                                label: '屏幕 ${i + 1}',
-                                selected: pi.currentDisplay == i,
-                                onTap: () {
-                                  bind.sessionSwitchDisplay(
-                                    isDesktop: true,
-                                    sessionId: _sessionId,
-                                    value: Int32List.fromList([i]),
-                                  );
-                                  widget.onClose();
-                                },
-                              ),
-                          ],
-                          if (supportsVirtualDisplay) ...[
-                            _pill(
-                              label: '+ 新增虚拟屏',
-                              selected: false,
-                              enabled: !inPrivacy && virtualDisplayCount < 4,
-                              onTap: () {
-                                bind.sessionToggleVirtualDisplay(
-                                  sessionId: _sessionId,
-                                  index: 0,
-                                  on: true,
-                                );
-                                showToast('正在新增虚拟显示器（1080p）...');
-                              },
-                            ),
-                            if (virtualDisplayCount > 0) ...[
-                              _pill(
-                                label: '- 移除1块',
-                                selected: false,
-                                enabled: !inPrivacy,
-                                onTap: () {
-                                  bind.sessionToggleVirtualDisplay(
-                                    sessionId: _sessionId,
-                                    index: 0,
-                                    on: false,
-                                  );
-                                  showToast('正在移除 1 块虚拟显示器...');
-                                },
-                              ),
-                              _pill(
-                                label: '清理虚拟屏',
-                                selected: false,
-                                enabled: !inPrivacy,
-                                onTap: () {
-                                  bind.sessionToggleVirtualDisplay(
-                                    sessionId: _sessionId,
-                                    index: kAllVirtualDisplay,
-                                    on: false,
-                                  );
-                                  showToast('正在清理全部虚拟显示器...');
-                                },
-                              ),
-                            ],
-                          ],
+                          const SizedBox(height: 14),
+                          _sectionLabel(
+                            curSupportsVdd && curVddCount > 0
+                                ? '多屏与虚拟屏（已开 $curVddCount 块虚拟屏）'
+                                : '多屏与虚拟屏',
+                          ),
+                          const SizedBox(height: 8),
+                          Obx(() {
+                            final inPrivacy = privacyModeState.isNotEmpty;
+                            return Wrap(
+                              spacing: 7,
+                              runSpacing: 7,
+                              children: [
+                                if (curDisplays.length > 1) ...[
+                                  _pill(
+                                    label: '全部屏幕',
+                                    selected:
+                                        curPi.currentDisplay == kAllDisplayValue,
+                                    onTap: () {
+                                      openMonitorInTheSameTab(
+                                        kAllDisplayValue,
+                                        widget.ffi,
+                                        curPi,
+                                      );
+                                      widget.onClose();
+                                    },
+                                  ),
+                                  for (var i = 0; i < curDisplays.length; i++)
+                                    _pill(
+                                      label: i == primaryIdx
+                                          ? '主屏 (屏幕 ${i + 1})'
+                                          : '屏幕 ${i + 1}',
+                                      selected: curPi.currentDisplay == i,
+                                      onTap: () {
+                                        openMonitorInTheSameTab(
+                                          i,
+                                          widget.ffi,
+                                          curPi,
+                                        );
+                                        widget.onClose();
+                                      },
+                                    ),
+                                ],
+                                if (curSupportsVdd) ...[
+                                  _pill(
+                                    label: '+ 新增虚拟屏',
+                                    selected: false,
+                                    enabled: !inPrivacy && curVddCount < 4,
+                                    onTap: () {
+                                      bind.sessionToggleVirtualDisplay(
+                                        sessionId: _sessionId,
+                                        index: 0,
+                                        on: true,
+                                      );
+                                      showToast('正在新增虚拟显示器（1080p）...');
+                                    },
+                                  ),
+                                  if (curVddCount > 0) ...[
+                                    _pill(
+                                      label: '- 移除1块',
+                                      selected: false,
+                                      enabled: !inPrivacy,
+                                      onTap: () {
+                                        if (curPi.currentDisplay != primaryIdx) {
+                                          openMonitorInTheSameTab(
+                                            primaryIdx,
+                                            widget.ffi,
+                                            curPi,
+                                          );
+                                        }
+                                        bind.sessionToggleVirtualDisplay(
+                                          sessionId: _sessionId,
+                                          index: 0,
+                                          on: false,
+                                        );
+                                        showToast('正在移除 1 块虚拟显示器...');
+                                      },
+                                    ),
+                                    _pill(
+                                      label: '清理虚拟屏',
+                                      selected: false,
+                                      enabled: !inPrivacy,
+                                      onTap: () {
+                                        if (curPi.currentDisplay != primaryIdx) {
+                                          openMonitorInTheSameTab(
+                                            primaryIdx,
+                                            widget.ffi,
+                                            curPi,
+                                          );
+                                        }
+                                        bind.sessionToggleVirtualDisplay(
+                                          sessionId: _sessionId,
+                                          index: kAllVirtualDisplay,
+                                          on: false,
+                                        );
+                                        showToast('正在清理全部虚拟显示器...');
+                                      },
+                                    ),
+                                  ],
+                                ],
+                              ],
+                            );
+                          }),
                         ],
                       );
-                    }),
-                  ],
+                    },
+                  ),
                   const SizedBox(height: 14),
                   _sectionLabel('帧率 (FPS)'),
                   const SizedBox(height: 8),

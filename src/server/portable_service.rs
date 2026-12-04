@@ -848,6 +848,7 @@ pub mod server {
                         && !vdd_attempted
                         && dxgi_probe_failed_in_gdi
                         && gdi_frames_after_probe_fail >= 3
+                        && crate::platform::parsec_vdd::extra_display_count() == 0
                     {
                         vdd_attempted = true;
                         match crate::platform::parsec_vdd::ParsecVddSession::activate(
@@ -897,7 +898,14 @@ pub mod server {
                         }
                     }
                     let confirmed_fallback = fallback.is_some();
-                    if confirmed_fallback && vdd_session.is_none() && !vdd_attempted {
+                    if confirmed_fallback
+                        && vdd_session.is_none()
+                        && !vdd_attempted
+                        && crate::platform::parsec_vdd::extra_display_count() == 0
+                        && c.as_mut()
+                            .and_then(|cap| cap.frame(Duration::from_millis(120)).ok())
+                            .is_none()
+                    {
                         vdd_attempted = true;
                         match crate::platform::parsec_vdd::ParsecVddSession::activate(
                             display_width as u32,

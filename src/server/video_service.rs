@@ -1021,10 +1021,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                         // is genuinely unavailable (monitor off/headless), never on a transient
                         // startup E_ACCESSDENIED / desktop-switch GDI fallback.
                         if crate::platform::parsec_vdd::is_available()
+                            && crate::platform::parsec_vdd::extra_display_count() == 0
+                            && !crate::platform::parsec_vdd::is_display_parsec_vdd(display_idx)
                             && !crate::platform::windows::desktop_changed()
                             && !is_process_consent_running().unwrap_or(false)
                             && !crate::platform::parsec_vdd::probe_physical_dxgi_alive()
                             && crate::platform::parsec_vdd::confirm_gdi_pixels_changing(display_idx)
+                            && !crate::platform::parsec_vdd::probe_physical_dxgi_alive()
                             && matches!(
                                 crate::platform::parsec_vdd::activate_global(
                                     capture_width as u32,
@@ -1063,21 +1066,40 @@ fn run(vs: VideoService) -> ResultType<()> {
                         && Instant::now() >= next_vdd_probe
                     {
                         next_vdd_probe = Instant::now() + Duration::from_secs(3);
+                        let extra_vdd_count = crate::platform::parsec_vdd::extra_display_count();
+                        let is_vdd_disp =
+                            crate::platform::parsec_vdd::is_display_parsec_vdd(display_idx);
                         if crate::platform::parsec_vdd::is_available()
+                            && extra_vdd_count == 0
+                            && !is_vdd_disp
                             && crate::platform::parsec_vdd::confirm_gdi_pixels_changing(display_idx)
                         {
-                            vdd_attempted = true;
-                            match crate::platform::parsec_vdd::activate_global(
-                                capture_width as u32,
-                                capture_height as u32,
-                                120,
+                            // Re-poll DXGI after GDI confirmed pixels changed. A live physical
+                            // monitor that was merely static during the prior WouldBlock window
+                            // will immediately deliver a frame here instead of detaching.
+                            let dxgi_delivered = c.frame(Duration::from_millis(120)).is_ok();
+                            if dxgi_delivered {
+                                dxgi_would_block_since = None;
+                                dxgi_would_block_count = 0;
+                            } else if crate::platform::parsec_vdd::should_activate_screen_off_vdd(
+                                extra_vdd_count,
+                                is_vdd_disp,
+                                true,
+                                false,
                             ) {
-                                Ok(true) => bail!("SWITCH"),
-                                Ok(false) => {}
-                                Err(err) => {
-                                    log::warn!(
-                                        "Parsec VDD activation failed in service mode: {err}"
-                                    );
+                                vdd_attempted = true;
+                                match crate::platform::parsec_vdd::activate_global(
+                                    capture_width as u32,
+                                    capture_height as u32,
+                                    120,
+                                ) {
+                                    Ok(true) => bail!("SWITCH"),
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        log::warn!(
+                                            "Parsec VDD activation failed in service mode: {err}"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1182,10 +1204,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                     {
                         vdd_attempted = true;
                         if crate::platform::parsec_vdd::is_available()
+                            && crate::platform::parsec_vdd::extra_display_count() == 0
+                            && !crate::platform::parsec_vdd::is_display_parsec_vdd(display_idx)
                             && !crate::platform::windows::desktop_changed()
                             && !is_process_consent_running().unwrap_or(false)
                             && !crate::platform::parsec_vdd::probe_physical_dxgi_alive()
                             && crate::platform::parsec_vdd::confirm_gdi_pixels_changing(display_idx)
+                            && !crate::platform::parsec_vdd::probe_physical_dxgi_alive()
                             && matches!(
                                 crate::platform::parsec_vdd::activate_global(
                                     capture_width as u32,

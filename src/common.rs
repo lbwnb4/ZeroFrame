@@ -1255,6 +1255,15 @@ pub fn get_product_display_name() -> String {
 }
 
 #[inline]
+pub fn get_product_version() -> &'static str {
+    if crate::connection_policy::LAN_OR_RELAY {
+        crate::connection_policy::PRODUCT_VERSION
+    } else {
+        crate::VERSION
+    }
+}
+
+#[inline]
 pub fn is_rustdesk() -> bool {
     hbb_common::config::APP_NAME.read().unwrap().eq("RustDesk")
 }
@@ -1273,8 +1282,28 @@ pub fn get_full_name() -> String {
     )
 }
 
+pub fn is_setup_exe_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let Some(mut stem) = lower.strip_suffix(".exe") else {
+        return false;
+    };
+    stem = stem.trim_end();
+    // Strip browser duplicate-download suffixes like " (1)" or "(2)".
+    if let Some(without_close) = stem.strip_suffix(')') {
+        if let Some((prefix, digits)) = without_close.rsplit_once('(') {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                stem = prefix.trim_end();
+            }
+        }
+    }
+    if stem.ends_with("no-install") || stem.ends_with("noinstall") {
+        return false;
+    }
+    stem.ends_with("install")
+}
+
 pub fn is_setup(name: &str) -> bool {
-    !config::is_disable_installation() && name.to_lowercase().ends_with("install.exe")
+    !config::is_disable_installation() && is_setup_exe_name(name)
 }
 
 pub fn get_custom_rendezvous_server(custom: String) -> String {
@@ -3235,6 +3264,17 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn setup_exe_name_handles_versioned_and_duplicate_downloads() {
+        assert!(is_setup_exe_name("ZeroFrame-install.exe"));
+        assert!(is_setup_exe_name("ZeroFrame-v1.1.1-install.exe"));
+        assert!(is_setup_exe_name("C:\\Downloads\\ZeroFrame-install (1).exe"));
+        assert!(is_setup_exe_name("ZeroFrame-v1.1.1-install (2).exe"));
+        assert!(!is_setup_exe_name("ZeroFrame-portable.exe"));
+        assert!(!is_setup_exe_name("ZeroFrame-no-install.exe"));
+        assert!(!is_setup_exe_name("ZeroFrame-no-install (1).exe"));
+    }
 
     #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {
