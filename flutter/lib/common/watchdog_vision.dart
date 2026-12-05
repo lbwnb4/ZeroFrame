@@ -7,7 +7,7 @@ import 'dart:typed_data';
 /// at 3s intervals) with zero external dependencies.
 const int kVisionMaxW = 960;
 const int kVisionMaxH = 540;
-const int kVisionTileSize = 32;
+const int kVisionTileSize = 16;
 
 /// Sensitivity profile for per-pixel RGB and tile micro-change thresholds.
 enum WatchdogSensitivity {
@@ -221,11 +221,32 @@ class MicroTileVisionEngine {
     _maskedTileCount = 0;
   }
 
-  /// Advances the anchor to [rgb] after confirming forward motion in
-  /// `screen_idle` mode, preserving the learned background mask.
+  /// Computes a per-pixel 3-frame temporal median of [a], [b], [c].
+  /// Preserves any persistent UI content (present in >= 2 of 3 frames) while
+  /// completely erasing single-frame drifting particles (snow / starfield).
+  Uint8List _median3(Uint8List a, Uint8List b, Uint8List c) {
+    final med = Uint8List(a.length);
+    for (var j = 0; j < med.length; j++) {
+      final va = a[j];
+      final vb = b[j];
+      final vc = c[j];
+      med[j] = (va >= vb)
+          ? (vb >= vc ? vb : (va >= vc ? vc : va))
+          : (va >= vc ? va : (vb >= vc ? vc : vb));
+    }
+    return med;
+  }
+
+  /// Advances the anchor after confirming forward motion in `screen_idle` mode,
+  /// using a 3-frame temporal median when history is available so drifting snow
+  /// particles are never frozen into the anchor.
   void commitAnchor(Uint8List rgb) {
     if (rgb.length != _pixelCount * 3) return;
-    _anchorRgb = Uint8List.fromList(rgb);
+    if (_prev1Rgb != null && _prev2Rgb != null && _prev3Rgb != null) {
+      _anchorRgb = _median3(_prev1Rgb!, _prev2Rgb!, _prev3Rgb!);
+    } else {
+      _anchorRgb = Uint8List.fromList(rgb);
+    }
     _prevDiffMask.fillRange(0, _pixelCount, 0);
     _prevTileAdvancePx.fillRange(0, _tileCount, 0);
   }
@@ -441,20 +462,8 @@ class MicroTileVisionEngine {
         _maskedTileCount = masked;
         // Build a 3-frame per-pixel median anchor so transient snow particles
         // present on the final warmup frame are completely scrubbed out!
-        if (_prev2Rgb != null && _prev3Rgb != null) {
-          final a = _prev1Rgb!;
-          final b = _prev2Rgb!;
-          final c = _prev3Rgb!;
-          final med = Uint8List(_pixelCount * 3);
-          for (var j = 0; j < med.length; j++) {
-            final va = a[j];
-            final vb = b[j];
-            final vc = c[j];
-            med[j] = (va >= vb)
-                ? (vb >= vc ? vb : (va >= vc ? vc : va))
-                : (va >= vc ? va : (vb >= vc ? vc : vb));
-          }
-          _anchorRgb = med;
+        if (_prev1Rgb != null && _prev2Rgb != null && _prev3Rgb != null) {
+          _anchorRgb = _median3(_prev1Rgb!, _prev2Rgb!, _prev3Rgb!);
         } else {
           _anchorRgb = Uint8List.fromList(curr);
         }
@@ -564,6 +573,20 @@ class MicroTileVisionEngine {
     for (var t = 0; t < _tileCount; t++) {
       _prevTileAdvancePx[t] =
           _tileCoreAdvancePx[t] >= 2 ? _tileAdvancePx[t] : 0;
+    }
+
+    // On frame 3 without warmup, scrub any single-frame snow dots that happened
+    // to sit in frame 0's raw anchor via 3-frame median (only if completely quiet
+    // with no candidate persistent pixels waiting to confirm on next tick).
+    if (!learnBackground &&
+        _framesSeen == 3 &&
+        !triggered &&
+        !hasCandidatePixels &&
+        _prev1Rgb != null &&
+        _prev2Rgb != null &&
+        _prev3Rgb != null) {
+      _anchorRgb = _median3(_prev1Rgb!, _prev2Rgb!, _prev3Rgb!);
+      _prevDiffMask.fillRange(0, _pixelCount, 0);
     }
 
     return WatchdogVisionMetrics(
