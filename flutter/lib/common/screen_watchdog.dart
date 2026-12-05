@@ -263,7 +263,6 @@ class ScreenWatchdogService {
       _lastAlertId = -1;
     }
     if (_syncTimer == null) {
-      AndroidKeepAlive.instance.setLoggedIn(true);
       _syncTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         unawaited(_pollTick());
       });
@@ -277,7 +276,7 @@ class ScreenWatchdogService {
   }
 
   void stop() {
-    AndroidKeepAlive.instance.setLoggedIn(false);
+    AndroidKeepAlive.instance.clearAll();
     _syncTimer?.cancel();
     _syncTimer = null;
     _hostTimer?.cancel();
@@ -318,6 +317,7 @@ class ScreenWatchdogService {
     if (updated == null) return false;
     activeTasks.assignAll(updated);
     _reconcileHostEvaluators();
+    _syncAndroidWatchdogPoller();
     return true;
   }
 
@@ -332,6 +332,7 @@ class ScreenWatchdogService {
     if (updated == null) return false;
     activeTasks.assignAll(updated);
     _reconcileHostEvaluators();
+    _syncAndroidWatchdogPoller();
     return true;
   }
 
@@ -386,6 +387,8 @@ class ScreenWatchdogService {
         _reconcileHostEvaluators();
       }
       if (alertRes != null) {
+        final nativeAlertId =
+            await AndroidKeepAlive.instance.getLastNativeAlertId();
         final wasInit = _lastAlertId < 0;
         if (alertRes.latestId > _lastAlertId) {
           _lastAlertId = alertRes.latestId;
@@ -397,6 +400,10 @@ class ScreenWatchdogService {
               recentAlerts.removeLast();
             }
             unreadAlertCount.value++;
+            // Skip duplicate OS notification if native Kotlin KeepAliveService already posted it in background.
+            if (alert.id <= nativeAlertId) {
+              continue;
+            }
             unawaited(
               NativeNotifier.show(
                 title: alert.title,
@@ -413,10 +420,21 @@ class ScreenWatchdogService {
           }
         }
       }
+      _syncAndroidWatchdogPoller();
     } catch (_) {
     } finally {
       _alertPolling = false;
     }
+  }
+
+  void _syncAndroidWatchdogPoller() {
+    if (kIsWeb || !Platform.isAndroid) return;
+    AndroidKeepAlive.instance.updateWatchdogState(
+      hasActiveWatchdog: activeTasks.isNotEmpty,
+      token: _token,
+      baseUrl: RemotePlayDirectoryClient.activeBaseUrl,
+      sinceId: _lastAlertId,
+    );
   }
 
   void _reconcileHostEvaluators() {

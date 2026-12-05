@@ -192,6 +192,7 @@ class RemotePlayDirectoryClient {
     kBuiltinDirectoryServer,
   ];
   static String _activeBaseUrl = _baseUrls.first;
+  static String get activeBaseUrl => _activeBaseUrl;
 
   static List<String> _candidateUrls() => [
         _activeBaseUrl,
