@@ -159,6 +159,25 @@ pub fn extra_display_count() -> usize {
     EXTRA_VDD_COUNT.load(Ordering::Relaxed)
 }
 
+pub const EXTRA_DISPLAY_CUSTOM_FLAG: u32 = 0x4000_0000;
+
+/// Decode `ToggleVirtualDisplay.display` into `(width, height, hz)`.
+/// Legacy clients send `0` (or small display indices), which keeps `1920x1080 @ 60Hz`.
+/// Wireless Secondary Display clients set bit 30 (`0x4000_0000`) and pack:
+/// - bits 21..29: `width / 8` (9 bits, up to 4088 px)
+/// - bits 12..20: `height / 8` (9 bits, up to 4088 px)
+/// - bits 4..11:  `hz` (8 bits, clamped to 60..=240)
+pub fn decode_extra_display_request(encoded: i32) -> (u32, u32, u32) {
+    let raw = encoded as u32;
+    if (raw & EXTRA_DISPLAY_CUSTOM_FLAG) == 0 {
+        return (1920, 1080, 60);
+    }
+    let w = (((raw >> 21) & 0x1FF) * 8).clamp(640, 3840);
+    let h = (((raw >> 12) & 0x1FF) * 8).clamp(480, 3840);
+    let hz = ((raw >> 4) & 0xFF).clamp(60, 240);
+    (w, h, hz)
+}
+
 pub fn should_activate_screen_off_vdd(
     extra_vdd_count: usize,
     is_vdd_display: bool,
@@ -220,9 +239,10 @@ fn ensure_extra_vdd_worker() -> ResultType<mpsc::Sender<ExtraVddCmd>> {
                 }) => {
                     let res = (|| -> ResultType<usize> {
                         validate_extra_add_count(indices.len())?;
-                        let w = width.max(640);
-                        let h_px = height.max(480);
+                        let w = width.clamp(640, 3840);
+                        let h_px = height.clamp(480, 3840);
                         let refresh = hz.clamp(60, 240);
+                        let existing_vdd = list_active_vdd_display_names();
                         if let Err(err) = write_vdd_preset(w, h_px, refresh) {
                             log::warn!("Failed to write Parsec VDD preset for extra display: {err}");
                         }
@@ -243,9 +263,18 @@ fn ensure_extra_vdd_worker() -> ResultType<mpsc::Sender<ExtraVddCmd>> {
                                 SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES,
                             )
                         };
+                        let applied = wait_for_new_vdd_display(
+                            &existing_vdd,
+                            Duration::from_millis(1500),
+                        )
+                        .and_then(|vdd_name| apply_extra_vdd_mode(&vdd_name, w, h_px, refresh));
                         log::info!(
-                            "Parsec VDD added extra virtual display: index={} total={} extend_rc={}",
+                            "Parsec VDD added extra virtual display: index={} req={}x{}@{}Hz applied={:?} total={} extend_rc={}",
                             idx,
+                            w,
+                            h_px,
+                            refresh,
+                            applied,
                             indices.len(),
                             extend_rc
                         );
@@ -330,11 +359,11 @@ pub fn add_extra_display(width: u32, height: u32, hz: u32) -> ResultType<usize> 
         })
         .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD worker unavailable: {e}"))?;
         return reply_rx2
-            .recv_timeout(Duration::from_secs(6))
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD add timeout: {e}"))?;
     }
     reply_rx
-        .recv_timeout(Duration::from_secs(6))
+        .recv_timeout(Duration::from_secs(10))
         .map_err(|e| hbb_common::anyhow::anyhow!("Parsec VDD add timeout: {e}"))?
 }
 
@@ -817,6 +846,75 @@ fn snapshot_physical_displays() -> Vec<SavedDisplay> {
     out
 }
 
+fn list_active_vdd_display_names() -> HashSet<[WCHAR; 32]> {
+    let mut out = HashSet::new();
+    let mut i: DWORD = 0;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+        if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+            break;
+        }
+        i += 1;
+        if dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0 {
+            continue;
+        }
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE != 0
+            && wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME)
+        {
+            out.insert(dd.DeviceName);
+        }
+    }
+    out
+}
+
+fn wait_for_new_vdd_display(
+    existing: &HashSet<[WCHAR; 32]>,
+    timeout: Duration,
+) -> Option<[WCHAR; 32]> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for name in list_active_vdd_display_names() {
+            if !existing.contains(&name) {
+                return Some(name);
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn apply_extra_vdd_mode(
+    vdd_name: &[WCHAR; 32],
+    width: u32,
+    height: u32,
+    target_hz: u32,
+) -> Option<(u32, u32, u32)> {
+    let mut cur_dm: DEVMODEW = unsafe { zeroed() };
+    cur_dm.dmSize = size_of::<DEVMODEW>() as u16;
+    let has_cur = unsafe {
+        EnumDisplaySettingsExW(vdd_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur_dm, 0) != FALSE
+    };
+    let mut dm = find_best_vdd_mode(vdd_name, width, height, target_hz);
+    if has_cur {
+        unsafe {
+            dm.u1.s2_mut().dmPosition = cur_dm.u1.s2().dmPosition;
+        }
+    }
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    let rc = unsafe { ChangeDisplaySettingsExW(vdd_name.as_ptr(), &mut dm, NULL as _, 0, null_mut()) };
+    if rc == DISP_CHANGE_SUCCESSFUL {
+        return Some((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
+    }
+    log::warn!(
+        "apply_extra_vdd_mode({}x{}@{}Hz) returned rc={rc}; keeping Windows extended mode",
+        dm.dmPelsWidth,
+        dm.dmPelsHeight,
+        dm.dmDisplayFrequency
+    );
+    None
+}
+
 fn wait_for_vdd_display(timeout: Duration) -> Option<[WCHAR; 32]> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -1265,5 +1363,31 @@ mod tests {
         assert!(!should_activate_screen_off_vdd(1, false, true, false));
         // Already capturing a Parsec VDD display — never trigger screen-off VDD switch.
         assert!(!should_activate_screen_off_vdd(0, true, true, false));
+    }
+
+    #[test]
+    fn decode_extra_display_request_handles_legacy_and_packed_modes() {
+        assert_eq!(decode_extra_display_request(0), (1920, 1080, 60));
+        assert_eq!(decode_extra_display_request(2), (1920, 1080, 60));
+
+        let pack = |w: u32, h: u32, hz: u32| -> i32 {
+            (EXTRA_DISPLAY_CUSTOM_FLAG | ((w / 8) << 21) | ((h / 8) << 12) | (hz << 4)) as i32
+        };
+        assert_eq!(
+            decode_extra_display_request(pack(2560, 1600, 120)),
+            (2560, 1600, 120)
+        );
+        assert_eq!(
+            decode_extra_display_request(pack(1920, 864, 120)),
+            (1920, 864, 120)
+        );
+        assert_eq!(
+            decode_extra_display_request(pack(1080, 2400, 144)),
+            (1080, 2400, 144)
+        );
+        assert_eq!(
+            decode_extra_display_request(pack(3840, 2160, 60)),
+            (3840, 2160, 60)
+        );
     }
 }

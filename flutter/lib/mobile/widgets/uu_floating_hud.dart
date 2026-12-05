@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/wireless_display_mode.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -290,16 +291,6 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
     return null;
   }
 
-  int _primaryDisplayIndex(PeerInfo curPi) {
-    final originIdx = curPi.displays.indexWhere((d) => d.x == 0 && d.y == 0);
-    if (originIdx >= 0) return originIdx;
-    if (curPi.primaryDisplay >= 0 &&
-        curPi.primaryDisplay < curPi.displays.length) {
-      return curPi.primaryDisplay;
-    }
-    return 0;
-  }
-
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
@@ -383,7 +374,7 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
                       builder: (_, __) {
                         final curPi = widget.ffi.ffiModel.pi;
                         final curDisplays = curPi.displays;
-                        final primaryIdx = _primaryDisplayIndex(curPi);
+                        final primaryIdx = primaryDisplayIndexOf(curPi);
                         final curSupportsVdd = !widget.ffi.ffiModel.viewOnly &&
                             curPi.platform == kPeerPlatformWindows &&
                             (curPi.isAmyuniIdd || curPi.isRustDeskIdd);
@@ -393,19 +384,139 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
                         if (curDisplays.length <= 1 && !curSupportsVdd) {
                           return const SizedBox.shrink();
                         }
+                        final wirelessCtrl = WirelessDisplayController.instance;
+                        final localSpec = wirelessCtrl.detectLocalSpec(context);
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const SizedBox(height: 14),
                             _sectionLabel(
                               curSupportsVdd && curVddCount > 0
-                                  ? '多屏与虚拟屏（已开 $curVddCount 块虚拟屏）'
-                                  : '多屏与虚拟屏',
+                                  ? '多屏与无线副屏（已开 $curVddCount 块虚拟屏）'
+                                  : '多屏与无线副屏',
                             ),
                             const SizedBox(height: 8),
                             Obx(() {
                               final inPrivacy = privacyModeState.isNotEmpty;
-                              return Wrap(
+                              final isWirelessOn =
+                                  wirelessCtrl.isActive(widget.peerId, curPi);
+                              final canToggleWireless = !inPrivacy &&
+                                  (isWirelessOn || curVddCount < 4);
+                              return Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  if (curSupportsVdd) ...[
+                                    InkWell(
+                                      onTap: canToggleWireless
+                                          ? () {
+                                              if (isWirelessOn) {
+                                                wirelessCtrl.exit(
+                                                  ffi: widget.ffi,
+                                                  peerId: widget.peerId,
+                                                );
+                                              } else {
+                                                wirelessCtrl.enter(
+                                                  context: context,
+                                                  ffi: widget.ffi,
+                                                  peerId: widget.peerId,
+                                                );
+                                              }
+                                              Navigator.of(context).pop();
+                                            }
+                                          : null,
+                                      borderRadius: BorderRadius.circular(11),
+                                      child: Container(
+                                        width: double.infinity,
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 10,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: isWirelessOn
+                                              ? const Color(0x2938BDF8)
+                                              : const Color(0xFF1B2330),
+                                          borderRadius:
+                                              BorderRadius.circular(11),
+                                          border: Border.all(
+                                            color: isWirelessOn
+                                                ? const Color(0xFF38BDF8)
+                                                : const Color(0x4D38BDF8),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              isWirelessOn
+                                                  ? Icons.cast_connected_rounded
+                                                  : Icons.add_to_queue_rounded,
+                                              size: 19,
+                                              color: canToggleWireless
+                                                  ? const Color(0xFF38BDF8)
+                                                  : Colors.white38,
+                                            ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    isWirelessOn
+                                                        ? '退出 120Hz 无线副屏'
+                                                        : '把本机作为 120Hz 无线副屏',
+                                                    style: TextStyle(
+                                                      color: canToggleWireless
+                                                          ? Colors.white
+                                                          : Colors.white38,
+                                                      fontSize: 13,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 1),
+                                                  Text(
+                                                    isWirelessOn
+                                                        ? '当前 ${wirelessCtrl.activeLabel(widget.peerId) ?? localSpec.label}，点击切回主屏并回收'
+                                                        : '自动匹配本机 ${localSpec.label} 无黑边扩展',
+                                                    style: const TextStyle(
+                                                      color: Colors.white60,
+                                                      fontSize: 11,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 9,
+                                                vertical: 3,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: isWirelessOn
+                                                    ? const Color(0xFF38BDF8)
+                                                    : const Color(0x2938BDF8),
+                                                borderRadius:
+                                                    BorderRadius.circular(999),
+                                              ),
+                                              child: Text(
+                                                isWirelessOn ? '运行中' : '开启',
+                                                style: TextStyle(
+                                                  color: isWirelessOn
+                                                      ? const Color(0xFF0E131A)
+                                                      : const Color(0xFF38BDF8),
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                  ],
+                                  Wrap(
                                 spacing: 8,
                                 runSpacing: 8,
                                 children: [
@@ -468,6 +579,9 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
                                                     curPi,
                                                   );
                                                 }
+                                                WirelessDisplayController
+                                                    .instance
+                                                    .clearState(widget.peerId);
                                                 bind.sessionToggleVirtualDisplay(
                                                   sessionId: _sessionId,
                                                   index: kAllVirtualDisplay,
@@ -478,6 +592,8 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
                                             : null,
                                       ),
                                   ],
+                                ],
+                                  ),
                                 ],
                               );
                             }),

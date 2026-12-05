@@ -5086,7 +5086,9 @@ impl Connection {
         if crate::platform::parsec_vdd::is_available() {
             let res = hbb_common::tokio::task::spawn_blocking(move || {
                 if t.on {
-                    crate::platform::parsec_vdd::add_extra_display(1920, 1080, 60).map(|_| ())
+                    let (w, h, hz) =
+                        crate::platform::parsec_vdd::decode_extra_display_request(t.display);
+                    crate::platform::parsec_vdd::add_extra_display(w, h, hz).map(|_| ())
                 } else if t.display < 0 {
                     crate::platform::parsec_vdd::remove_all_extra_displays();
                     Ok(())
