@@ -102,6 +102,8 @@ class WatchdogTaskItem {
     required this.mode,
     required this.region,
     this.windowTitle = '',
+    this.sensitivity = 'high',
+    this.learnBackground = false,
     required this.idleSeconds,
     required this.processName,
     required this.note,
@@ -115,6 +117,8 @@ class WatchdogTaskItem {
   final String mode;
   final WatchdogRegion region;
   final String windowTitle;
+  final String sensitivity;
+  final bool learnBackground;
   final int idleSeconds;
   final String processName;
   final String note;
@@ -129,6 +133,8 @@ class WatchdogTaskItem {
       mode: (raw['mode'] ?? '').toString(),
       region: WatchdogRegion.fromJson(raw['region']),
       windowTitle: (raw['window_title'] ?? '').toString(),
+      sensitivity: (raw['sensitivity'] ?? 'standard').toString(),
+      learnBackground: raw['learn_bg'] == true,
       idleSeconds: (raw['idle_seconds'] as num?)?.toInt() ?? 120,
       processName: (raw['process_name'] ?? '').toString(),
       note: (raw['note'] ?? '').toString(),
@@ -691,6 +697,8 @@ class RemotePlayDirectoryClient {
     String mode = 'screen_idle',
     WatchdogRegion region = const WatchdogRegion(),
     String windowTitle = '',
+    String sensitivity = 'high',
+    bool learnBackground = false,
     int idleSeconds = 180,
     String processName = '',
     String note = '',
@@ -708,6 +716,8 @@ class RemotePlayDirectoryClient {
             'mode': mode,
             'region': region.toJson(),
             'window_title': windowTitle,
+            'sensitivity': sensitivity,
+            'learn_bg': learnBackground,
             'idle_seconds': idleSeconds,
             'process_name': processName,
             'note': note,

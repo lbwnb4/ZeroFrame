@@ -9,8 +9,11 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/android_keep_alive.dart';
 import 'package:flutter_hbb/common/native_notifier.dart';
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
+import 'package:flutter_hbb/common/watchdog_vision.dart';
 import 'package:get/get.dart';
 import 'package:win32/win32.dart' as win32;
+
+export 'package:flutter_hbb/common/watchdog_vision.dart';
 
 const int kWatchdogGridW = 32;
 const int kWatchdogGridH = 18;
@@ -84,13 +87,17 @@ T? matchWindowByTitle<T>(
 
 /// Pure, deterministic state machine for evaluating a single watchdog task.
 class WatchdogTaskEvaluator {
-  WatchdogTaskEvaluator(this.task, DateTime now) : _lastMotionAt = now;
+  WatchdogTaskEvaluator(this.task, DateTime now)
+      : _lastMotionAt = now,
+        _vision = MicroTileVisionEngine(
+          sensitivity: parseWatchdogSensitivity(task.sensitivity),
+          learnBackground: task.learnBackground,
+        );
 
   final WatchdogTaskItem task;
-  Uint8List? _baseline;
-  Uint8List? _previous;
+  final MicroTileVisionEngine _vision;
   DateTime _lastMotionAt;
-  int _consecutiveChanges = 0;
+  DateTime? _pendingMotionAt;
   bool _sawProcessRunning = false;
   int _missingProcessTicks = 0;
   int _missingWindowTicks = 0;
@@ -98,38 +105,40 @@ class WatchdogTaskEvaluator {
   String get _targetLabel =>
       task.windowTitle.isNotEmpty ? '窗口「${task.windowTitle}」' : '监控区域';
 
-  /// Returns a non-null trigger description when the rule fires.
-  String? evaluateFrame(Uint8List sample, DateTime now) {
+  /// Evaluates a high-resolution RGB frame using ZeroFrame's self-built
+  /// [MicroTileVisionEngine]. Returns a non-null trigger description on fire.
+  String? evaluateRgbFrame(WatchdogRgbFrame frame, DateTime now) {
     _missingWindowTicks = 0;
     if (task.mode == 'screen_change') {
-      if (_baseline == null) {
-        _baseline = Uint8List.fromList(sample);
-        return null;
-      }
-      final delta = computeFrameDelta(_baseline!, sample);
-      if (delta >= kWatchdogChangeThreshold) {
-        _consecutiveChanges++;
-        if (_consecutiveChanges >= 2) {
-          final note = task.note.isNotEmpty ? '（${task.note}）' : '';
-          return '$_targetLabel画面发生变化$note，请及时查看。';
-        }
-      } else {
-        _consecutiveChanges = 0;
+      final metrics = _vision.observe(frame, isIdleMode: false);
+      if (metrics.triggered) {
+        final note = task.note.isNotEmpty ? '（${task.note}）' : '';
+        return '$_targetLabel画面发生变化$note，请及时查看。';
       }
       return null;
     }
 
     if (task.mode == 'screen_idle') {
-      if (_previous == null) {
-        _previous = Uint8List.fromList(sample);
+      final metrics = _vision.observe(frame, isIdleMode: true);
+      if (metrics.warmingUp) {
         _lastMotionAt = now;
+        _pendingMotionAt = null;
         return null;
       }
-      final delta = computeFrameDelta(_previous!, sample);
-      if (delta >= kWatchdogChangeThreshold) {
-        _previous = Uint8List.fromList(sample);
-        _lastMotionAt = now;
+      if (metrics.triggered) {
+        _vision.commitAnchor(frame.rgb);
+        // If frame is still moving right now, anchor clock to `now`; if this
+        // tick merely confirmed a one-shot jump from the previous tick, anchor
+        // to when that jump first occurred so idle timing stays exact!
+        _lastMotionAt =
+            metrics.stillMovingNow ? now : (_pendingMotionAt ?? now);
+        _pendingMotionAt = null;
         return null;
+      }
+      if (metrics.hasCandidatePixels) {
+        _pendingMotionAt ??= now;
+      } else {
+        _pendingMotionAt = null;
       }
       final idleSec = now.difference(_lastMotionAt).inSeconds;
       if (idleSec >= task.idleSeconds) {
@@ -141,6 +150,24 @@ class WatchdogTaskEvaluator {
       }
     }
     return null;
+  }
+
+  /// Backwards-compatible helper for 1-channel luma grids (e.g., compact tests).
+  String? evaluateFrame(Uint8List sample, DateTime now) {
+    final len = sample.length;
+    if (len == 0) return null;
+    final int w;
+    final int h;
+    if (len == kWatchdogGridW * kWatchdogGridH) {
+      w = kWatchdogGridW;
+      h = kWatchdogGridH;
+    } else {
+      final side = math.sqrt(len).floor().clamp(1, len);
+      w = side;
+      h = (len ~/ side).clamp(1, len);
+    }
+    final frame = WatchdogRgbFrame.fromLuma(sample, width: w, height: h);
+    return evaluateRgbFrame(frame, now);
   }
 
   /// Returns a non-null trigger description when a locked target window disappears.
@@ -172,8 +199,76 @@ class WatchdogTaskEvaluator {
   }
 }
 
-/// Captures a normalized desktop region on Windows into a compact 32x18 luma grid.
-Uint8List? captureWindowsRegionLuma32x18(WatchdogRegion region) {
+/// Computes proportional capture dimensions capped at [kVisionMaxW] x [kVisionMaxH].
+/// Smaller windows are preserved at 1:1 native pixel resolution with zero dilution.
+({int width, int height}) computeWatchdogCaptureSize(int srcW, int srcH) {
+  if (srcW <= 0 || srcH <= 0) return (width: 0, height: 0);
+  if (srcW <= kVisionMaxW && srcH <= kVisionMaxH) {
+    return (width: srcW, height: srcH);
+  }
+  final scale = math.min(kVisionMaxW / srcW, kVisionMaxH / srcH);
+  final dstW = (srcW * scale).round().clamp(32, kVisionMaxW);
+  final dstH = (srcH * scale).round().clamp(18, kVisionMaxH);
+  return (width: dstW, height: dstH);
+}
+
+WatchdogRgbFrame? _extractRgbFromBitmap(
+  int dc,
+  int bitmap,
+  int width,
+  int height, {
+  bool rejectAllBlack = false,
+}) {
+  final bmi = calloc<win32.BITMAPINFO>();
+  final bgra = calloc<Uint8>(width * height * 4);
+  try {
+    bmi.ref.bmiHeader.biSize = sizeOf<win32.BITMAPINFOHEADER>();
+    bmi.ref.bmiHeader.biWidth = width;
+    bmi.ref.bmiHeader.biHeight = -height; // top-down
+    bmi.ref.bmiHeader.biPlanes = 1;
+    bmi.ref.bmiHeader.biBitCount = 32;
+    bmi.ref.bmiHeader.biCompression = win32.BI_COMPRESSION.BI_RGB;
+
+    final scanlines = win32.GetDIBits(
+      dc,
+      bitmap,
+      0,
+      height,
+      bgra,
+      bmi,
+      win32.DIB_USAGE.DIB_RGB_COLORS,
+    );
+    if (scanlines == 0) return null;
+
+    final pxCount = width * height;
+    final rgb = Uint8List(pxCount * 3);
+    var maxCh = 0;
+    for (var i = 0; i < pxCount; i++) {
+      final s = i * 4;
+      final d = i * 3;
+      final b = bgra[s];
+      final g = bgra[s + 1];
+      final r = bgra[s + 2];
+      rgb[d] = r;
+      rgb[d + 1] = g;
+      rgb[d + 2] = b;
+      if (r > maxCh) maxCh = r;
+      if (g > maxCh) maxCh = g;
+      if (b > maxCh) maxCh = b;
+    }
+    if (rejectAllBlack && maxCh == 0) return null;
+    return WatchdogRgbFrame(width: width, height: height, rgb: rgb);
+  } catch (_) {
+    return null;
+  } finally {
+    calloc.free(bgra);
+    calloc.free(bmi);
+  }
+}
+
+/// Captures a normalized desktop region on Windows into an HD RGB frame
+/// (up to 960x540, or 1:1 native pixels for smaller regions).
+WatchdogRgbFrame? captureWindowsRegionRgb(WatchdogRegion region) {
   if (kIsWeb || !Platform.isWindows) return null;
   final screenW = win32.GetSystemMetrics(win32.SYSTEM_METRICS_INDEX.SM_CXSCREEN);
   final screenH = win32.GetSystemMetrics(win32.SYSTEM_METRICS_INDEX.SM_CYSCREEN);
@@ -184,6 +279,9 @@ Uint8List? captureWindowsRegionLuma32x18(WatchdogRegion region) {
   final rw = (region.w * screenW).round().clamp(1, screenW - rx);
   final rh = (region.h * screenH).round().clamp(1, screenH - ry);
 
+  final dst = computeWatchdogCaptureSize(rw, rh);
+  if (dst.width <= 0 || dst.height <= 0) return null;
+
   final screenDC = win32.GetDC(0);
   if (screenDC == 0) return null;
   final memDC = win32.CreateCompatibleDC(screenDC);
@@ -193,8 +291,8 @@ Uint8List? captureWindowsRegionLuma32x18(WatchdogRegion region) {
   }
   final bitmap = win32.CreateCompatibleBitmap(
     screenDC,
-    kWatchdogGridW,
-    kWatchdogGridH,
+    dst.width,
+    dst.height,
   );
   if (bitmap == 0) {
     win32.DeleteDC(memDC);
@@ -203,17 +301,14 @@ Uint8List? captureWindowsRegionLuma32x18(WatchdogRegion region) {
   }
 
   final oldObj = win32.SelectObject(memDC, bitmap);
-  final bmi = calloc<win32.BITMAPINFO>();
-  final bufSize = kWatchdogGridW * kWatchdogGridH * 4;
-  final pixels = calloc<Uint8>(bufSize);
   try {
     win32.SetStretchBltMode(memDC, win32.STRETCH_BLT_MODE.HALFTONE);
     final ok = win32.StretchBlt(
       memDC,
       0,
       0,
-      kWatchdogGridW,
-      kWatchdogGridH,
+      dst.width,
+      dst.height,
       screenDC,
       rx,
       ry,
@@ -222,39 +317,10 @@ Uint8List? captureWindowsRegionLuma32x18(WatchdogRegion region) {
       win32.ROP_CODE.SRCCOPY,
     );
     if (ok == 0) return null;
-
-    bmi.ref.bmiHeader.biSize = sizeOf<win32.BITMAPINFOHEADER>();
-    bmi.ref.bmiHeader.biWidth = kWatchdogGridW;
-    bmi.ref.bmiHeader.biHeight = -kWatchdogGridH; // top-down
-    bmi.ref.bmiHeader.biPlanes = 1;
-    bmi.ref.bmiHeader.biBitCount = 32;
-    bmi.ref.bmiHeader.biCompression = win32.BI_COMPRESSION.BI_RGB;
-
-    final scanlines = win32.GetDIBits(
-      memDC,
-      bitmap,
-      0,
-      kWatchdogGridH,
-      pixels,
-      bmi,
-      win32.DIB_USAGE.DIB_RGB_COLORS,
-    );
-    if (scanlines == 0) return null;
-
-    final out = Uint8List(kWatchdogGridW * kWatchdogGridH);
-    for (var i = 0; i < out.length; i++) {
-      final base = i * 4;
-      final b = pixels[base];
-      final g = pixels[base + 1];
-      final r = pixels[base + 2];
-      out[i] = ((r * 77 + g * 150 + b * 29) >> 8);
-    }
-    return out;
+    return _extractRgbFromBitmap(memDC, bitmap, dst.width, dst.height);
   } catch (_) {
     return null;
   } finally {
-    calloc.free(pixels);
-    calloc.free(bmi);
     win32.SelectObject(memDC, oldObj);
     win32.DeleteObject(bitmap);
     win32.DeleteDC(memDC);
@@ -349,90 +415,44 @@ List<String> enumerateWindowsOpenWindowTitles() {
   return titles;
 }
 
-/// Captures a single target window on Windows into a 32x18 luma grid.
+/// Captures a single target window on Windows into an HD RGB frame (up to
+/// 960x540, or 1:1 native pixels for smaller windows).
 /// Uses DWM PrintWindow(PW_RENDERFULLCONTENT) first so dynamic wallpapers and
 /// overlapping windows never interfere; falls back to cropping the window rect.
-({bool found, Uint8List? luma}) captureWindowsSingleWindowLuma32x18(
+({bool found, WatchdogRgbFrame? frame}) captureWindowsSingleWindowRgb(
   String targetTitle,
 ) {
-  if (kIsWeb || !Platform.isWindows) return (found: false, luma: null);
+  if (kIsWeb || !Platform.isWindows) return (found: false, frame: null);
   final match = matchWindowByTitle(
     targetTitle,
     _enumerateWindowsEntries(includeMinimized: true),
     (e) => e.title,
   );
-  if (match == null) return (found: false, luma: null);
+  if (match == null) return (found: false, frame: null);
   final hwnd = match.hwnd;
   if (win32.IsIconic(hwnd) != 0) {
     // Window is still open, just minimized; skip frame evaluation.
-    return (found: true, luma: null);
+    return (found: true, frame: null);
   }
 
   final rect = calloc<win32.RECT>();
   try {
     if (win32.GetWindowRect(hwnd, rect) == 0) {
-      return (found: true, luma: null);
+      return (found: true, frame: null);
     }
     final winLeft = rect.ref.left;
     final winTop = rect.ref.top;
     final winW = rect.ref.right - winLeft;
     final winH = rect.ref.bottom - winTop;
-    if (winW <= 0 || winH <= 0) return (found: true, luma: null);
+    if (winW <= 0 || winH <= 0) return (found: true, frame: null);
+
+    final dst = computeWatchdogCaptureSize(winW, winH);
+    if (dst.width <= 0 || dst.height <= 0) return (found: true, frame: null);
 
     final screenDC = win32.GetDC(0);
-    if (screenDC == 0) return (found: true, luma: null);
-    final smallDC = win32.CreateCompatibleDC(screenDC);
-    final smallBmp = win32.CreateCompatibleBitmap(
-      screenDC,
-      kWatchdogGridW,
-      kWatchdogGridH,
-    );
-    if (smallDC == 0 || smallBmp == 0) {
-      if (smallBmp != 0) win32.DeleteObject(smallBmp);
-      if (smallDC != 0) win32.DeleteDC(smallDC);
-      win32.ReleaseDC(0, screenDC);
-      return (found: true, luma: null);
-    }
-
-    final oldSmall = win32.SelectObject(smallDC, smallBmp);
-    final bmi = calloc<win32.BITMAPINFO>();
-    final bufSize = kWatchdogGridW * kWatchdogGridH * 4;
-    final pixels = calloc<Uint8>(bufSize);
-
-    Uint8List? extractSmallLuma() {
-      bmi.ref.bmiHeader.biSize = sizeOf<win32.BITMAPINFOHEADER>();
-      bmi.ref.bmiHeader.biWidth = kWatchdogGridW;
-      bmi.ref.bmiHeader.biHeight = -kWatchdogGridH;
-      bmi.ref.bmiHeader.biPlanes = 1;
-      bmi.ref.bmiHeader.biBitCount = 32;
-      bmi.ref.bmiHeader.biCompression = win32.BI_COMPRESSION.BI_RGB;
-      final scanlines = win32.GetDIBits(
-        smallDC,
-        smallBmp,
-        0,
-        kWatchdogGridH,
-        pixels,
-        bmi,
-        win32.DIB_USAGE.DIB_RGB_COLORS,
-      );
-      if (scanlines == 0) return null;
-      final out = Uint8List(kWatchdogGridW * kWatchdogGridH);
-      var maxLuma = 0;
-      for (var i = 0; i < out.length; i++) {
-        final base = i * 4;
-        final l = ((pixels[base + 2] * 77 +
-                pixels[base + 1] * 150 +
-                pixels[base] * 29) >>
-            8);
-        out[i] = l;
-        if (l > maxLuma) maxLuma = l;
-      }
-      return maxLuma > 0 ? out : null;
-    }
+    if (screenDC == 0) return (found: true, frame: null);
 
     try {
-      win32.SetStretchBltMode(smallDC, win32.STRETCH_BLT_MODE.HALFTONE);
-
       // 1) Primary path: PrintWindow with PW_RENDERFULLCONTENT isolates this window alone.
       final fullDC = win32.CreateCompatibleDC(screenDC);
       final fullBmp = win32.CreateCompatibleBitmap(screenDC, winW, winH);
@@ -440,23 +460,60 @@ List<String> enumerateWindowsOpenWindowTitles() {
         final oldFull = win32.SelectObject(fullDC, fullBmp);
         try {
           if (win32.PrintWindow(hwnd, fullDC, _kPwRenderFullContent) != 0) {
-            final scaled = win32.StretchBlt(
-              smallDC,
-              0,
-              0,
-              kWatchdogGridW,
-              kWatchdogGridH,
-              fullDC,
-              0,
-              0,
-              winW,
-              winH,
-              win32.ROP_CODE.SRCCOPY,
-            );
-            if (scaled != 0) {
-              final luma = extractSmallLuma();
-              if (luma != null) {
-                return (found: true, luma: luma);
+            if (dst.width == winW && dst.height == winH) {
+              final rgb = _extractRgbFromBitmap(
+                fullDC,
+                fullBmp,
+                winW,
+                winH,
+                rejectAllBlack: true,
+              );
+              if (rgb != null) return (found: true, frame: rgb);
+            } else {
+              final scaledDC = win32.CreateCompatibleDC(screenDC);
+              final scaledBmp = win32.CreateCompatibleBitmap(
+                screenDC,
+                dst.width,
+                dst.height,
+              );
+              if (scaledDC != 0 && scaledBmp != 0) {
+                final oldScaled = win32.SelectObject(scaledDC, scaledBmp);
+                try {
+                  win32.SetStretchBltMode(
+                    scaledDC,
+                    win32.STRETCH_BLT_MODE.HALFTONE,
+                  );
+                  if (win32.StretchBlt(
+                        scaledDC,
+                        0,
+                        0,
+                        dst.width,
+                        dst.height,
+                        fullDC,
+                        0,
+                        0,
+                        winW,
+                        winH,
+                        win32.ROP_CODE.SRCCOPY,
+                      ) !=
+                      0) {
+                    final rgb = _extractRgbFromBitmap(
+                      scaledDC,
+                      scaledBmp,
+                      dst.width,
+                      dst.height,
+                      rejectAllBlack: true,
+                    );
+                    if (rgb != null) return (found: true, frame: rgb);
+                  }
+                } finally {
+                  win32.SelectObject(scaledDC, oldScaled);
+                  win32.DeleteObject(scaledBmp);
+                  win32.DeleteDC(scaledDC);
+                }
+              } else {
+                if (scaledBmp != 0) win32.DeleteObject(scaledBmp);
+                if (scaledDC != 0) win32.DeleteDC(scaledDC);
               }
             }
           }
@@ -481,32 +538,56 @@ List<String> enumerateWindowsOpenWindowTitles() {
         final sy = winTop.clamp(0, screenH - 1);
         final sw = (rect.ref.right.clamp(0, screenW) - sx).clamp(1, screenW - sx);
         final sh = (rect.ref.bottom.clamp(0, screenH) - sy).clamp(1, screenH - sy);
-        if (win32.StretchBlt(
-              smallDC,
-              0,
-              0,
-              kWatchdogGridW,
-              kWatchdogGridH,
-              screenDC,
-              sx,
-              sy,
-              sw,
-              sh,
-              win32.ROP_CODE.SRCCOPY,
-            ) !=
-            0) {
-          return (found: true, luma: extractSmallLuma());
+        final fbDst = computeWatchdogCaptureSize(sw, sh);
+        final fbDC = win32.CreateCompatibleDC(screenDC);
+        final fbBmp = win32.CreateCompatibleBitmap(
+          screenDC,
+          fbDst.width,
+          fbDst.height,
+        );
+        if (fbDC != 0 && fbBmp != 0) {
+          final oldFb = win32.SelectObject(fbDC, fbBmp);
+          try {
+            win32.SetStretchBltMode(fbDC, win32.STRETCH_BLT_MODE.HALFTONE);
+            if (win32.StretchBlt(
+                  fbDC,
+                  0,
+                  0,
+                  fbDst.width,
+                  fbDst.height,
+                  screenDC,
+                  sx,
+                  sy,
+                  sw,
+                  sh,
+                  win32.ROP_CODE.SRCCOPY,
+                ) !=
+                0) {
+              return (
+                found: true,
+                frame: _extractRgbFromBitmap(
+                  fbDC,
+                  fbBmp,
+                  fbDst.width,
+                  fbDst.height,
+                  rejectAllBlack: true,
+                ),
+              );
+            }
+          } finally {
+            win32.SelectObject(fbDC, oldFb);
+            win32.DeleteObject(fbBmp);
+            win32.DeleteDC(fbDC);
+          }
+        } else {
+          if (fbBmp != 0) win32.DeleteObject(fbBmp);
+          if (fbDC != 0) win32.DeleteDC(fbDC);
         }
       }
-      return (found: true, luma: null);
+      return (found: true, frame: null);
     } catch (_) {
-      return (found: true, luma: null);
+      return (found: true, frame: null);
     } finally {
-      calloc.free(pixels);
-      calloc.free(bmi);
-      win32.SelectObject(smallDC, oldSmall);
-      win32.DeleteObject(smallBmp);
-      win32.DeleteDC(smallDC);
       win32.ReleaseDC(0, screenDC);
     }
   } finally {
@@ -627,6 +708,8 @@ class ScreenWatchdogService {
     required String mode,
     WatchdogRegion region = const WatchdogRegion(),
     String windowTitle = '',
+    String sensitivity = 'high',
+    bool learnBackground = false,
     int idleSeconds = 180,
     String processName = '',
     String note = '',
@@ -640,6 +723,8 @@ class ScreenWatchdogService {
       mode: mode,
       region: region,
       windowTitle: windowTitle,
+      sensitivity: sensitivity,
+      learnBackground: learnBackground,
       idleSeconds: idleSeconds,
       processName: processName,
       note: note,
@@ -815,16 +900,16 @@ class ScreenWatchdogService {
           final running = await isWindowsProcessRunning(task.processName);
           reason = entry.value.evaluateProcessRunning(running);
         } else if (task.windowTitle.isNotEmpty) {
-          final cap = captureWindowsSingleWindowLuma32x18(task.windowTitle);
+          final cap = captureWindowsSingleWindowRgb(task.windowTitle);
           if (!cap.found) {
             reason = entry.value.evaluateWindowMissing();
-          } else if (cap.luma != null) {
-            reason = entry.value.evaluateFrame(cap.luma!, now);
+          } else if (cap.frame != null) {
+            reason = entry.value.evaluateRgbFrame(cap.frame!, now);
           }
         } else {
-          final sample = captureWindowsRegionLuma32x18(task.region);
-          if (sample != null) {
-            reason = entry.value.evaluateFrame(sample, now);
+          final frame = captureWindowsRegionRgb(task.region);
+          if (frame != null) {
+            reason = entry.value.evaluateRgbFrame(frame, now);
           }
         }
         if (reason != null) {

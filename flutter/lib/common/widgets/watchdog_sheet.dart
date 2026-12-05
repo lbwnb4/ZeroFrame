@@ -91,6 +91,8 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
   int _idleSeconds = 180;
   String _targetScope = 'region'; // region | window
   String _regionKey = 'full';
+  String _sensitivity = 'high'; // high | standard
+  bool _learnBackground = false;
   final TextEditingController _windowCtrl = TextEditingController();
   final TextEditingController _procCtrl =
       TextEditingController(text: 'python.exe');
@@ -163,6 +165,8 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
       mode: _mode,
       region: region,
       windowTitle: isWindowScope ? _windowCtrl.text.trim() : '',
+      sensitivity: _sensitivity,
+      learnBackground: _learnBackground,
       idleSeconds: _idleSeconds,
       processName: _mode == 'process_exit'
           ? sanitizeProcessName(_procCtrl.text)
@@ -463,6 +467,90 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
                           style: TextStyle(color: Colors.white54, fontSize: 11),
                         ),
                       ],
+                      const SizedBox(height: 10),
+                      _subLabel('自研微变识别灵敏度'),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _chip(
+                            label: '高敏微变（PR进度条/小字/变色）',
+                            selected: _sensitivity == 'high',
+                            onTap: () => setState(() => _sensitivity = 'high'),
+                          ),
+                          _chip(
+                            label: '标准抗噪',
+                            selected: _sensitivity == 'standard',
+                            onTap: () =>
+                                setState(() => _sensitivity = 'standard'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      InkWell(
+                        onTap: () => setState(
+                          () => _learnBackground = !_learnBackground,
+                        ),
+                        borderRadius: BorderRadius.circular(10),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _wdCard,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: _learnBackground
+                                  ? const Color(0x70D8EB87)
+                                  : Colors.white12,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                _learnBackground
+                                    ? Icons.auto_awesome_rounded
+                                    : Icons.auto_awesome_outlined,
+                                color: _learnBackground
+                                    ? _wdLime
+                                    : Colors.white54,
+                                size: 17,
+                              ),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '动态背景自学习（抗动态壁纸 / 飘雪）',
+                                      style: TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    Text(
+                                      '开启后前 15 秒自动学习屏蔽循环动画与飘雪区域',
+                                      style: TextStyle(
+                                        color: Colors.white54,
+                                        fontSize: 10.5,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Switch.adaptive(
+                                value: _learnBackground,
+                                activeColor: _wdLime,
+                                onChanged: (v) =>
+                                    setState(() => _learnBackground = v),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ],
                     if (_mode == 'process_exit') ...[
                       _subLabel('目标 Windows 进程名'),
@@ -682,13 +770,16 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
   String _describeTask(WatchdogTaskItem t) {
     final note = t.note.isNotEmpty ? ' · ${t.note}' : '';
     final win = t.windowTitle.isNotEmpty ? ' [窗口: ${t.windowTitle}]' : '';
+    final alg = t.mode == 'process_exit'
+        ? ''
+        : '${t.sensitivity == 'high' ? ' [高敏]' : ''}${t.learnBackground ? ' [背景自学习]' : ''}';
     switch (t.mode) {
       case 'process_exit':
         return '监听进程结束：${t.processName}$note';
       case 'screen_change':
-        return '监听画面变动$win$note';
+        return '监听画面变动$win$alg$note';
       default:
-        return '监听画面静止 >= ${t.idleSeconds ~/ 60} 分钟$win$note';
+        return '监听画面静止 >= ${t.idleSeconds ~/ 60} 分钟$win$alg$note';
     }
   }
 

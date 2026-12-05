@@ -25,17 +25,19 @@ type WatchdogWindowInfo struct {
 }
 
 type WatchdogTask struct {
-	TaskID      string         `json:"task_id"`
-	DeviceID    string         `json:"device_id"`
-	DeviceName  string         `json:"device_name"`
-	Mode        string         `json:"mode"` // "screen_change" | "screen_idle" | "process_exit"
-	Region      WatchdogRegion `json:"region"`
-	WindowTitle string         `json:"window_title"`
-	IdleSeconds int            `json:"idle_seconds"`
-	ProcessName string         `json:"process_name"`
-	Note        string         `json:"note"`
-	Active      bool           `json:"active"`
-	CreatedAt   int64          `json:"created_at"`
+	TaskID          string         `json:"task_id"`
+	DeviceID        string         `json:"device_id"`
+	DeviceName      string         `json:"device_name"`
+	Mode            string         `json:"mode"` // "screen_change" | "screen_idle" | "process_exit"
+	Region          WatchdogRegion `json:"region"`
+	WindowTitle     string         `json:"window_title"`
+	Sensitivity     string         `json:"sensitivity"` // "standard" | "high"
+	LearnBackground bool           `json:"learn_bg"`
+	IdleSeconds     int            `json:"idle_seconds"`
+	ProcessName     string         `json:"process_name"`
+	Note            string         `json:"note"`
+	Active          bool           `json:"active"`
+	CreatedAt       int64          `json:"created_at"`
 }
 
 type WatchdogAlert struct {
@@ -161,6 +163,11 @@ func (w *WatchdogStore) UpsertTask(accKey string, t WatchdogTask) WatchdogTask {
 		t.TaskID = "wd_" + randomHex(8)
 	}
 	t.Region = normalizeWatchdogRegion(t.Region)
+	if strings.ToLower(strings.TrimSpace(t.Sensitivity)) == "high" {
+		t.Sensitivity = "high"
+	} else {
+		t.Sensitivity = "standard"
+	}
 	if t.IdleSeconds < 15 {
 		t.IdleSeconds = 15
 	} else if t.IdleSeconds > 7200 {
