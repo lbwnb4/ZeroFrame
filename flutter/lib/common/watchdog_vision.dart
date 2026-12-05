@@ -449,15 +449,47 @@ class MicroTileVisionEngine {
       _prevTileAdvancePx.setAll(0, _tileAdvancePx);
 
       if (_framesSeen == warmupFrames) {
-        var masked = 0;
+        final rawMask = Uint8List(_tileCount);
         for (var t = 0; t < _tileCount; t++) {
           // A tile that repeatedly moved during warmup is learned as dynamic
-          // background (live wallpaper, looping banner, snow zone).
+          // background (live wallpaper, looping banner, game lobby sway/timer).
           final isDynamic = isIdleMode
               ? (_tileOscHits[t] >= 2 && _tileWarmupPeak[t] >= 8)
-              : (_tileWarmupHits[t] >= 2 || _tileWarmupPeak[t] >= 12);
-          _tileMasked[t] = isDynamic ? 1 : 0;
-          if (isDynamic) masked++;
+              : (_tileWarmupHits[t] >= 1 && _tileWarmupPeak[t] >= 6);
+          rawMask[t] = isDynamic ? 1 : 0;
+        }
+        // In screen_change mode, dilate the learned dynamic mask by 1 tile
+        // (16px halo) so full-cycle 3D lobby character sway and adjacent timer
+        // digits (e.g., 00:09 -> 00:15) are shielded from false alerts.
+        var masked = 0;
+        if (!isIdleMode) {
+          for (var ty = 0; ty < _tilesY; ty++) {
+            for (var tx = 0; tx < _tilesX; tx++) {
+              final t = ty * _tilesX + tx;
+              var hit = rawMask[t] != 0;
+              if (!hit) {
+                for (var dy = -1; dy <= 1 && !hit; dy++) {
+                  final ny = ty + dy;
+                  if (ny < 0 || ny >= _tilesY) continue;
+                  for (var dx = -1; dx <= 1; dx++) {
+                    final nx = tx + dx;
+                    if (nx < 0 || nx >= _tilesX) continue;
+                    if (rawMask[ny * _tilesX + nx] != 0) {
+                      hit = true;
+                      break;
+                    }
+                  }
+                }
+              }
+              _tileMasked[t] = hit ? 1 : 0;
+              if (hit) masked++;
+            }
+          }
+        } else {
+          for (var t = 0; t < _tileCount; t++) {
+            _tileMasked[t] = rawMask[t];
+            if (rawMask[t] != 0) masked++;
+          }
         }
         _maskedTileCount = masked;
         // Build a 3-frame per-pixel median anchor so transient snow particles
@@ -495,6 +527,8 @@ class MicroTileVisionEngine {
     var totalAdvancingPx = 0;
     var hasCandidatePixels = false;
     var triggered = false;
+    final dynamicSceneChange =
+        !isIdleMode && learnBackground && _maskedTileCount > 0;
 
     for (var t = 0; t < _tileCount; t++) {
       final pPx = _tilePersistPx[t];
@@ -504,14 +538,16 @@ class MicroTileVisionEngine {
 
       if (masked) {
         if (!isIdleMode) {
-          // In screen_change: even a masked tile (e.g. faint snow zone) still
-          // triggers if a major persistent structural surge (>= 3x warmup peak
-          // and >= 40px) lands on it (e.g., AI dumps a paragraph of text!).
-          final surgeThresh = math.max(minPersistTile * 3, _tileWarmupPeak[t] * 3);
-          if (pPx >= surgeThresh && pPx >= 40) {
+          // In screen_change: even a masked tile (e.g. faint snow zone or 3D
+          // lobby center) still triggers if a major persistent structural surge
+          // (>= 3x warmup peak and >= 48px) lands on it!
+          final surgeThresh = math.max(minPersistTile * 4, _tileWarmupPeak[t] * 3);
+          if (pPx >= surgeThresh && pPx >= 48 && _tileCorePersistPx[t] >= 4) {
             activeTiles++;
             totalPersistPx += pPx;
-            triggered = true;
+            if (!dynamicSceneChange || activeTiles >= 2 || totalPersistPx >= 96) {
+              triggered = true;
+            }
           }
         }
         continue;
@@ -525,7 +561,9 @@ class MicroTileVisionEngine {
       if (pPx >= minPersistTile && hasCoreStructure) {
         activeTiles++;
         totalPersistPx += pPx;
-        triggered = true;
+        if (!dynamicSceneChange || activeTiles >= 2 || totalPersistPx >= 64) {
+          triggered = true;
+        }
       } else if (pPx >= minStraddle && hasCoreStructure) {
         totalPersistPx += pPx;
         // Check horizontal or vertical adjacent tile for a bar straddling a
@@ -540,7 +578,9 @@ class MicroTileVisionEngine {
               _tileCorePersistPx[rIdx] >= 2 &&
               pPx + _tilePersistPx[rIdx] >= minPersistTile) {
             activeTiles++;
-            triggered = true;
+            if (!dynamicSceneChange || activeTiles >= 2 || totalPersistPx >= 64) {
+              triggered = true;
+            }
           }
         }
         if (ty + 1 < _tilesY) {
@@ -551,7 +591,9 @@ class MicroTileVisionEngine {
               _tileCorePersistPx[dIdx] >= 2 &&
               pPx + _tilePersistPx[dIdx] >= minPersistTile) {
             activeTiles++;
-            triggered = true;
+            if (!dynamicSceneChange || activeTiles >= 2 || totalPersistPx >= 64) {
+              triggered = true;
+            }
           }
         }
       }
