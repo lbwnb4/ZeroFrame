@@ -32,7 +32,8 @@
         android:icon="@drawable/remoteplay_launcher"
         android:label="@string/app_name"
         android:roundIcon="@drawable/remoteplay_launcher"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="true">
 
         <receiver
             android:name=".BootReceiver"

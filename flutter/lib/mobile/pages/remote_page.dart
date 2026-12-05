@@ -476,6 +476,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       });
     }
     // update for Scaffold
+    if (!mounted) return;
     setState(() {});
   }
 

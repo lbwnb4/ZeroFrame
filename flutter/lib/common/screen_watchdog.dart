@@ -42,10 +42,17 @@ String sanitizeProcessName(String raw) {
 const Set<String> _kIgnoredWindowTitles = {
   'program manager',
   'windows input experience',
+  'windows 输入体验',
   'default ime',
   'msctfime ui',
   'microsoft text input application',
   'nvidia geforce overlay',
+  'amd dvr overlay',
+  'quick settings',
+  '搜索',
+  '开始',
+  '通知中心',
+  'olemainthreadwndname',
   '零帧远控',
   'zeroframe',
 };
@@ -258,15 +265,16 @@ Uint8List? captureWindowsRegionLuma32x18(WatchdogRegion region) {
 const int _kPwRenderFullContent = 2;
 
 List<({int hwnd, String title})> _enumerateWindowsEntries({
-  bool includeMinimized = false,
+  bool includeMinimized = true,
 }) {
   if (kIsWeb || !Platform.isWindows) return const [];
   final out = <({int hwnd, String title})>[];
   final rect = calloc<win32.RECT>();
+  final cloaked = calloc<Uint32>();
   try {
     var hwnd = win32.GetTopWindow(0);
     var guard = 0;
-    while (hwnd != 0 && guard++ < 512) {
+    while (hwnd != 0 && guard++ < 4096) {
       if (win32.IsWindowVisible(hwnd) != 0) {
         final minimized = win32.IsIconic(hwnd) != 0;
         if (!minimized || includeMinimized) {
@@ -274,28 +282,44 @@ List<({int hwnd, String title})> _enumerateWindowsEntries({
             hwnd,
             win32.WINDOW_LONG_PTR_INDEX.GWL_EXSTYLE,
           );
-          if ((exStyle & win32.WINDOW_EX_STYLE.WS_EX_TOOLWINDOW) == 0) {
-            final len = win32.GetWindowTextLength(hwnd);
-            if (len > 0 && len < 512) {
-              final buf = win32.wsalloc(len + 1);
-              try {
-                final copied = win32.GetWindowText(hwnd, buf, len + 1);
-                if (copied > 0) {
-                  final title = buf.toDartString().trim();
-                  if (!isWatchdogIgnoredWindowTitle(title)) {
-                    var sizeOk = minimized;
-                    if (!sizeOk && win32.GetWindowRect(hwnd, rect) != 0) {
-                      final w = rect.ref.right - rect.ref.left;
-                      final h = rect.ref.bottom - rect.ref.top;
-                      sizeOk = w >= 120 && h >= 80;
-                    }
-                    if (sizeOk) {
-                      out.add((hwnd: hwnd, title: title));
+          final isToolWindow =
+              (exStyle & win32.WINDOW_EX_STYLE.WS_EX_TOOLWINDOW) != 0;
+          final isAppWindow =
+              (exStyle & win32.WINDOW_EX_STYLE.WS_EX_APPWINDOW) != 0;
+          final hasOwner =
+              win32.GetWindow(hwnd, win32.GET_WINDOW_CMD.GW_OWNER) != 0;
+          if (!isToolWindow && (!hasOwner || isAppWindow)) {
+            cloaked.value = 0;
+            final hr = win32.DwmGetWindowAttribute(
+              hwnd,
+              win32.DWMWINDOWATTRIBUTE.DWMWA_CLOAKED,
+              cloaked,
+              sizeOf<Uint32>(),
+            );
+            final isCloaked = hr == 0 && cloaked.value != 0;
+            if (!isCloaked) {
+              final len = win32.GetWindowTextLength(hwnd);
+              if (len > 0 && len < 512) {
+                final buf = win32.wsalloc(len + 1);
+                try {
+                  final copied = win32.GetWindowText(hwnd, buf, len + 1);
+                  if (copied > 0) {
+                    final title = buf.toDartString().trim();
+                    if (!isWatchdogIgnoredWindowTitle(title)) {
+                      var sizeOk = minimized;
+                      if (!sizeOk && win32.GetWindowRect(hwnd, rect) != 0) {
+                        final w = rect.ref.right - rect.ref.left;
+                        final h = rect.ref.bottom - rect.ref.top;
+                        sizeOk = w >= 120 && h >= 80;
+                      }
+                      if (sizeOk) {
+                        out.add((hwnd: hwnd, title: title));
+                      }
                     }
                   }
+                } finally {
+                  calloc.free(buf);
                 }
-              } finally {
-                calloc.free(buf);
               }
             }
           }
@@ -305,20 +329,21 @@ List<({int hwnd, String title})> _enumerateWindowsEntries({
     }
   } catch (_) {
   } finally {
+    calloc.free(cloaked);
     calloc.free(rect);
   }
   return out;
 }
 
-/// Returns visible top-level window titles on Windows in front-to-back Z-order.
+/// Returns visible top-level taskbar window titles on Windows in Z-order.
 List<String> enumerateWindowsOpenWindowTitles() {
-  final entries = _enumerateWindowsEntries();
+  final entries = _enumerateWindowsEntries(includeMinimized: true);
   final seen = <String>{};
   final titles = <String>[];
   for (final e in entries) {
     if (seen.add(e.title)) {
       titles.add(e.title);
-      if (titles.length >= 20) break;
+      if (titles.length >= 24) break;
     }
   }
   return titles;

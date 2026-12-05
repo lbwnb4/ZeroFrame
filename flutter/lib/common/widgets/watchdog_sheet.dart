@@ -459,7 +459,7 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
                         ),
                         const SizedBox(height: 6),
                         const Text(
-                          '独立窗口采帧：只盯选定窗口自身画面，忽略动态壁纸与其它窗口干扰，被遮挡也可持续监控。',
+                          '独立窗口采帧：只盯选定窗口自身画面，忽略动态壁纸与其它窗口干扰，被遮挡也可持续监控（请保持目标窗口非最小化）。',
                           style: TextStyle(color: Colors.white54, fontSize: 11),
                         ),
                       ],
