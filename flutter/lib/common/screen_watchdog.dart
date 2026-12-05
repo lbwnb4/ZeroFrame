@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/common/android_keep_alive.dart';
 import 'package:flutter_hbb/common/native_notifier.dart';
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
 import 'package:get/get.dart';
@@ -262,6 +263,7 @@ class ScreenWatchdogService {
       _lastAlertId = -1;
     }
     if (_syncTimer == null) {
+      AndroidKeepAlive.instance.setLoggedIn(true);
       _syncTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         unawaited(_pollTick());
       });
@@ -275,6 +277,7 @@ class ScreenWatchdogService {
   }
 
   void stop() {
+    AndroidKeepAlive.instance.setLoggedIn(false);
     _syncTimer?.cancel();
     _syncTimer = null;
     _hostTimer?.cancel();

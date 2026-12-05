@@ -41,8 +41,10 @@ import android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlan
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.PowerManager
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
@@ -616,6 +618,46 @@ class MainActivity : FlutterActivity() {
                         XXPermissions.with(this)
                             .permission("android.permission.POST_NOTIFICATIONS")
                             .request { _, _ -> }
+                    }
+                    result.success(true)
+                }
+                "set_keep_alive" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val enabled = args?.get("enabled") == true
+                    val inSession = args?.get("in_session") == true
+                    val text = (args?.get("text") as? String).orEmpty()
+                    if (enabled) {
+                        KeepAliveService.startOrUpdate(this, inSession, text)
+                    } else {
+                        KeepAliveService.stop(this)
+                    }
+                    result.success(true)
+                }
+                "is_ignoring_battery_optimizations" -> {
+                    val ignoring = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        pm.isIgnoringBatteryOptimizations(packageName)
+                    } else {
+                        true
+                    }
+                    result.success(ignoring)
+                }
+                "request_ignore_battery_optimizations" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                                val intent = Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:$packageName")
+                                )
+                                startActivity(intent)
+                            }
+                        } catch (_: Exception) {
+                            try {
+                                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            } catch (_: Exception) {}
+                        }
                     }
                     result.success(true)
                 }

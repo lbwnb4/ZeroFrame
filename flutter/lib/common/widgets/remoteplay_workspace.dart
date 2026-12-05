@@ -8,6 +8,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/remote_device_policy.dart';
 import 'package:flutter_hbb/common/relay_queue_manager.dart';
+import 'package:flutter_hbb/common/android_keep_alive.dart';
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
 import 'package:flutter_hbb/common/screen_watchdog.dart';
 import 'package:flutter_hbb/common/widgets/watchdog_sheet.dart';
@@ -3014,6 +3015,35 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                   },
                 ),
               ),
+              if (!widget.desktop && !isWeb && isAndroid)
+                FutureBuilder<bool>(
+                  future:
+                      AndroidKeepAlive.instance.isIgnoringBatteryOptimizations(),
+                  builder: (_, snap) {
+                    final ok = snap.data == true;
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('后台保活与电池白名单'),
+                      subtitle: Text(
+                        ok
+                            ? '已加入系统电池白名单，切后台不易被系统冻结断连'
+                            : '建议开启「无限制/忽略电池优化」，防止切后台几十秒被系统冻结',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      trailing: ok
+                          ? const Icon(Icons.verified_rounded,
+                              color: Color(0xff22c55e))
+                          : TextButton(
+                              onPressed: () async {
+                                await AndroidKeepAlive.instance
+                                    .requestIgnoreBatteryOptimizations();
+                                if (mounted) setState(() {});
+                              },
+                              child: const Text('去开启'),
+                            ),
+                    );
+                  },
+                ),
               if (widget.desktop)
                 ListTile(
                   contentPadding: EdgeInsets.zero,

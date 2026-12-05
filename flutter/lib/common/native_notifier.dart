@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:get/get.dart';
 
 /// Dispatches native OS system notifications directly to Windows PC and Android phone
 /// without any email or external push service setup.
@@ -88,93 +88,40 @@ class NativeNotifier {
       } catch (_) {}
     }
 
-    // 2. Interactive in-app banner so foreground users can act immediately.
+    // 2. Interactive in-app snackbar so foreground users can act immediately.
     try {
-      BotToast.showCustomNotification(
-        duration: const Duration(seconds: 7),
-        toastBuilder: (cancel) => Material(
-          color: Colors.transparent,
-          child: Container(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            constraints: const BoxConstraints(maxWidth: 440),
-            decoration: BoxDecoration(
-              color: const Color(0xF51D2621),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0x99D8EB87), width: 1.1),
-              boxShadow: const [
-                BoxShadow(
-                  color: Colors.black54,
-                  blurRadius: 18,
-                  offset: Offset(0, 6),
-                ),
-              ],
-            ),
-            child: Row(
-              children: [
-                const Icon(
-                  Icons.notifications_active_rounded,
-                  color: Color(0xFFD8EB87),
-                  size: 22,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        body,
-                        maxLines: 3,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (onTap != null) ...[
-                  const SizedBox(width: 8),
-                  TextButton(
-                    onPressed: () {
-                      cancel();
-                      onTap();
-                    },
-                    style: TextButton.styleFrom(
-                      backgroundColor: const Color(0xFFD8EB87),
-                      foregroundColor: const Color(0xFF141B17),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      minimumSize: Size.zero,
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    child: const Text(
-                      '立即连接',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
+      if (Get.overlayContext != null) {
+        Get.snackbar(
+          title,
+          body,
+          snackPosition: SnackPosition.TOP,
+          duration: const Duration(seconds: 6),
+          backgroundColor: const Color(0xF51D2621),
+          colorText: Colors.white,
+          borderColor: const Color(0x99D8EB87),
+          borderWidth: 1.1,
+          margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          icon: const Icon(
+            Icons.notifications_active_rounded,
+            color: Color(0xFFD8EB87),
           ),
-        ),
-      );
+          mainButton: onTap != null
+              ? TextButton(
+                  onPressed: () {
+                    Get.closeCurrentSnackbar();
+                    onTap();
+                  },
+                  child: const Text(
+                    '立即连接',
+                    style: TextStyle(
+                      color: Color(0xFFD8EB87),
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                )
+              : null,
+        );
+      }
     } catch (_) {}
   }
 }

@@ -6,6 +6,7 @@ import 'file_manager_page.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_hbb/common/android_keep_alive.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -277,6 +278,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    if (isAndroid && !isWeb) {
+      AndroidKeepAlive.instance.leaveRemoteSession();
+    }
     final texture = _remoteDecodeTexture;
     if (texture != null) {
       unawaited(gFFI.invokeMethod('release_remote_decode_texture', texture));
@@ -331,6 +335,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Future<void> _startRemoteVideo() async {
     if (isAndroid && !isWeb) {
+      AndroidKeepAlive.instance.enterRemoteSession();
       int? texture;
       try {
         texture = await gFFI.invokeMethodWithResult<int>(
@@ -363,8 +368,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
       _restoreImmersiveAndCanvas(delayMs: 180);
-      if (isAndroid && !isWeb && _remoteDecodeTexture == -1 && gFFI.ffiModel.pi.isSet.value) {
+      if (isAndroid &&
+          !isWeb &&
+          (_remoteDecodeTexture == -1 || _remoteDecodeTexture == -2) &&
+          gFFI.ffiModel.pi.isSet.value) {
         Timer(const Duration(milliseconds: 120), () {
+          if (mounted) {
+            sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
+          }
+        });
+        Timer(const Duration(milliseconds: 420), () {
           if (mounted) {
             sessionRefreshVideo(sessionId, gFFI.ffiModel.pi);
           }
