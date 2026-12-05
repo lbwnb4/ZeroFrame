@@ -20,12 +20,17 @@ type WatchdogRegion struct {
 	H float64 `json:"h"`
 }
 
+type WatchdogWindowInfo struct {
+	Title string `json:"title"`
+}
+
 type WatchdogTask struct {
 	TaskID      string         `json:"task_id"`
 	DeviceID    string         `json:"device_id"`
 	DeviceName  string         `json:"device_name"`
 	Mode        string         `json:"mode"` // "screen_change" | "screen_idle" | "process_exit"
 	Region      WatchdogRegion `json:"region"`
+	WindowTitle string         `json:"window_title"`
 	IdleSeconds int            `json:"idle_seconds"`
 	ProcessName string         `json:"process_name"`
 	Note        string         `json:"note"`
@@ -47,8 +52,9 @@ type WatchdogAlert struct {
 type WatchdogStore struct {
 	mu      sync.Mutex
 	nextID  int64
-	tasks   map[string]map[string]*WatchdogTask // account -> task_id -> task
-	alerts  map[string][]WatchdogAlert          // account -> ring buffer
+	tasks   map[string]map[string]*WatchdogTask       // account -> task_id -> task
+	alerts  map[string][]WatchdogAlert                // account -> ring buffer
+	windows map[string]map[string][]WatchdogWindowInfo // account -> device_id -> windows
 	nowFunc func() int64
 }
 
@@ -57,8 +63,49 @@ func NewWatchdogStore(nowFn func() int64) *WatchdogStore {
 		nextID:  1,
 		tasks:   map[string]map[string]*WatchdogTask{},
 		alerts:  map[string][]WatchdogAlert{},
+		windows: map[string]map[string][]WatchdogWindowInfo{},
 		nowFunc: nowFn,
 	}
+}
+
+func (w *WatchdogStore) SetDeviceWindows(accKey, deviceID string, list []WatchdogWindowInfo) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if deviceID == "" {
+		return
+	}
+	byDev := w.windows[accKey]
+	if byDev == nil {
+		byDev = map[string][]WatchdogWindowInfo{}
+		w.windows[accKey] = byDev
+	}
+	clean := make([]WatchdogWindowInfo, 0, len(list))
+	seen := map[string]bool{}
+	for _, item := range list {
+		title := strings.TrimSpace(item.Title)
+		if title == "" || seen[title] {
+			continue
+		}
+		seen[title] = true
+		clean = append(clean, WatchdogWindowInfo{Title: title})
+		if len(clean) >= 24 {
+			break
+		}
+	}
+	byDev[deviceID] = clean
+}
+
+func (w *WatchdogStore) GetDeviceWindows(accKey, deviceID string) []WatchdogWindowInfo {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	byDev := w.windows[accKey]
+	if byDev == nil {
+		return []WatchdogWindowInfo{}
+	}
+	src := byDev[deviceID]
+	out := make([]WatchdogWindowInfo, len(src))
+	copy(out, src)
+	return out
 }
 
 func clamp01(v float64) float64 {
@@ -237,6 +284,7 @@ func (s *DirectoryServer) handleWatchdogTask(w http.ResponseWriter, r *http.Requ
 	}
 	req.DeviceID = strings.TrimSpace(req.DeviceID)
 	req.DeviceName = strings.TrimSpace(req.DeviceName)
+	req.WindowTitle = strings.TrimSpace(req.WindowTitle)
 	req.ProcessName = strings.TrimSpace(req.ProcessName)
 	req.Note = strings.TrimSpace(req.Note)
 	req.Mode = strings.TrimSpace(req.Mode)
@@ -343,4 +391,40 @@ func (s *DirectoryServer) handleWatchdogAlerts(w http.ResponseWriter, r *http.Re
 		"latest_id": latestID,
 		"alerts":    alerts,
 	})
+}
+
+func (s *DirectoryServer) handleWatchdogWindows(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	accKey, _, _, ok := s.bearerAccountLocked(r)
+	s.mu.RUnlock()
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		var req struct {
+			DeviceID string               `json:"device_id"`
+			Windows  []WatchdogWindowInfo `json:"windows"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		devID := strings.TrimSpace(req.DeviceID)
+		if devID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "device_id required"})
+			return
+		}
+		s.watchdog.SetDeviceWindows(accKey, devID, req.Windows)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case http.MethodGet:
+		devID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"windows": s.watchdog.GetDeviceWindows(accKey, devID),
+		})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+	}
 }

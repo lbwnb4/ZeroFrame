@@ -11,6 +11,7 @@ void main() {
       required String mode,
       int idleSeconds = 60,
       String processName = '',
+      String windowTitle = '',
       String note = '跑训练',
     }) {
       return WatchdogTaskItem(
@@ -19,6 +20,7 @@ void main() {
         deviceName: 'Dorm-PC',
         mode: mode,
         region: const WatchdogRegion(),
+        windowTitle: windowTitle,
         idleSeconds: idleSeconds,
         processName: processName,
         note: note,
@@ -83,6 +85,40 @@ void main() {
         NativeNotifier.escapeXml('A & B <test> "quoted"'),
         'A &amp; B &lt;test&gt; &quot;quoted&quot;',
       );
+    });
+
+    test('matchWindowByTitle prefers exact match then case-insensitive substring', () {
+      final list = [
+        'train.py - Visual Studio Code',
+        'Visual Studio Code',
+        'Windows PowerShell',
+      ];
+      expect(
+        matchWindowByTitle('visual studio code', list, (s) => s),
+        'Visual Studio Code',
+      );
+      expect(
+        matchWindowByTitle('powershell', list, (s) => s),
+        'Windows PowerShell',
+      );
+      expect(matchWindowByTitle('blender', list, (s) => s), isNull);
+    });
+
+    test('single-window task fires alert when locked window closes', () {
+      final t0 = DateTime(2026, 12, 5, 16, 0, 0);
+      final eval = WatchdogTaskEvaluator(
+        makeTask(
+          mode: 'screen_idle',
+          windowTitle: 'Blender',
+          note: '渲染任务',
+        ),
+        t0,
+      );
+      expect(eval.evaluateWindowMissing(), isNull);
+      final msg = eval.evaluateWindowMissing();
+      expect(msg, isNotNull);
+      expect(msg, contains('Blender'));
+      expect(msg, contains('已关闭'));
     });
   });
 }

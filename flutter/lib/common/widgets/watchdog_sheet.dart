@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart' hide Dialog;
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
@@ -87,11 +89,34 @@ class _WatchdogPanel extends StatefulWidget {
 class _WatchdogPanelState extends State<_WatchdogPanel> {
   String _mode = 'screen_idle'; // screen_idle | screen_change | process_exit
   int _idleSeconds = 180;
+  String _targetScope = 'region'; // region | window
   String _regionKey = 'full';
+  final TextEditingController _windowCtrl = TextEditingController();
   final TextEditingController _procCtrl =
       TextEditingController(text: 'python.exe');
   final TextEditingController _noteCtrl = TextEditingController();
+  List<String> _remoteWindows = const [];
+  bool _loadingWindows = false;
   bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadRemoteWindows());
+  }
+
+  Future<void> _loadRemoteWindows() async {
+    if (_loadingWindows) return;
+    setState(() => _loadingWindows = true);
+    final list = await ScreenWatchdogService.instance.fetchDeviceWindows(
+      widget.deviceId,
+    );
+    if (!mounted) return;
+    setState(() {
+      _remoteWindows = list;
+      _loadingWindows = false;
+    });
+  }
 
   static const _quickProcs = [
     'python.exe',
@@ -111,6 +136,7 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
 
   @override
   void dispose() {
+    _windowCtrl.dispose();
     _procCtrl.dispose();
     _noteCtrl.dispose();
     super.dispose();
@@ -122,6 +148,13 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
       showToast('请输入要监听的进程名，例如 python.exe');
       return;
     }
+    final isWindowScope =
+        (_mode == 'screen_idle' || _mode == 'screen_change') &&
+            _targetScope == 'window';
+    if (isWindowScope && _windowCtrl.text.trim().isEmpty) {
+      showToast('请选择一个窗口，或输入窗口标题关键词');
+      return;
+    }
     setState(() => _submitting = true);
     final region = _regionPresets[_regionKey]?.$2 ?? const WatchdogRegion();
     final ok = await ScreenWatchdogService.instance.createTask(
@@ -129,6 +162,7 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
       deviceName: widget.deviceName,
       mode: _mode,
       region: region,
+      windowTitle: isWindowScope ? _windowCtrl.text.trim() : '',
       idleSeconds: _idleSeconds,
       processName: _mode == 'process_exit'
           ? sanitizeProcessName(_procCtrl.text)
@@ -298,21 +332,137 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
                       const SizedBox(height: 10),
                     ],
                     if (_mode == 'screen_idle' || _mode == 'screen_change') ...[
-                      _subLabel('监控屏幕区域'),
+                      _subLabel('盯屏目标范围'),
                       const SizedBox(height: 6),
                       Wrap(
                         spacing: 8,
                         runSpacing: 8,
                         children: [
-                          for (final entry in _regionPresets.entries)
-                            _chip(
-                              label: entry.value.$1,
-                              selected: _regionKey == entry.key,
-                              onTap: () =>
-                                  setState(() => _regionKey = entry.key),
-                            ),
+                          _chip(
+                            label: '按屏幕区域',
+                            selected: _targetScope == 'region',
+                            onTap: () => setState(() => _targetScope = 'region'),
+                          ),
+                          _chip(
+                            label: '指定单个窗口（抗动态壁纸）',
+                            selected: _targetScope == 'window',
+                            onTap: () {
+                              setState(() => _targetScope = 'window');
+                              if (_remoteWindows.isEmpty) {
+                                unawaited(_loadRemoteWindows());
+                              }
+                            },
+                          ),
                         ],
                       ),
+                      const SizedBox(height: 10),
+                      if (_targetScope == 'region') ...[
+                        _subLabel('监控屏幕区域'),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final entry in _regionPresets.entries)
+                              _chip(
+                                label: entry.value.$1,
+                                selected: _regionKey == entry.key,
+                                onTap: () =>
+                                    setState(() => _regionKey = entry.key),
+                              ),
+                          ],
+                        ),
+                      ] else ...[
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _subLabel('选择目标电脑当前打开的窗口'),
+                            ),
+                            TextButton.icon(
+                              onPressed:
+                                  _loadingWindows ? null : _loadRemoteWindows,
+                              style: TextButton.styleFrom(
+                                foregroundColor: _wdLime,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              icon: const Icon(Icons.refresh_rounded, size: 14),
+                              label: Text(
+                                _loadingWindows ? '刷新中...' : '刷新列表',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        if (_loadingWindows && _remoteWindows.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 8),
+                            child: Text(
+                              '正在读取目标电脑打开的窗口...',
+                              style: TextStyle(
+                                color: Colors.white54,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          )
+                        else if (_remoteWindows.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 8),
+                            child: Text(
+                              '暂未获取到窗口列表（请确保电脑端已升级至 v1.3.2 并登录同账号，或直接输入窗口标题关键词）',
+                              style: TextStyle(
+                                color: Colors.white54,
+                                fontSize: 11,
+                              ),
+                            ),
+                          )
+                        else ...[
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final title in _remoteWindows)
+                                _chip(
+                                  label: title.length > 26
+                                      ? '${title.substring(0, 26)}…'
+                                      : title,
+                                  selected: _windowCtrl.text.trim() == title,
+                                  onTap: () =>
+                                      setState(() => _windowCtrl.text = title),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        TextField(
+                          controller: _windowCtrl,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 13,
+                          ),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            hintText: '可点选上方窗口，或手输标题关键词（如 PowerShell / Blender）',
+                            hintStyle: const TextStyle(color: Colors.white38),
+                            filled: true,
+                            fillColor: _wdCard,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          '独立窗口采帧：只盯选定窗口自身画面，忽略动态壁纸与其它窗口干扰，被遮挡也可持续监控。',
+                          style: TextStyle(color: Colors.white54, fontSize: 11),
+                        ),
+                      ],
                     ],
                     if (_mode == 'process_exit') ...[
                       _subLabel('目标 Windows 进程名'),
@@ -531,13 +681,14 @@ class _WatchdogPanelState extends State<_WatchdogPanel> {
 
   String _describeTask(WatchdogTaskItem t) {
     final note = t.note.isNotEmpty ? ' · ${t.note}' : '';
+    final win = t.windowTitle.isNotEmpty ? ' [窗口: ${t.windowTitle}]' : '';
     switch (t.mode) {
       case 'process_exit':
         return '监听进程结束：${t.processName}$note';
       case 'screen_change':
-        return '监听画面变动$note';
+        return '监听画面变动$win$note';
       default:
-        return '监听画面静止 >= ${t.idleSeconds ~/ 60} 分钟$note';
+        return '监听画面静止 >= ${t.idleSeconds ~/ 60} 分钟$win$note';
     }
   }
 

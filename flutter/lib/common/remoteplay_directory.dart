@@ -101,6 +101,7 @@ class WatchdogTaskItem {
     required this.deviceName,
     required this.mode,
     required this.region,
+    this.windowTitle = '',
     required this.idleSeconds,
     required this.processName,
     required this.note,
@@ -113,6 +114,7 @@ class WatchdogTaskItem {
   final String deviceName;
   final String mode;
   final WatchdogRegion region;
+  final String windowTitle;
   final int idleSeconds;
   final String processName;
   final String note;
@@ -126,6 +128,7 @@ class WatchdogTaskItem {
       deviceName: (raw['device_name'] ?? '').toString(),
       mode: (raw['mode'] ?? '').toString(),
       region: WatchdogRegion.fromJson(raw['region']),
+      windowTitle: (raw['window_title'] ?? '').toString(),
       idleSeconds: (raw['idle_seconds'] as num?)?.toInt() ?? 120,
       processName: (raw['process_name'] ?? '').toString(),
       note: (raw['note'] ?? '').toString(),
@@ -687,6 +690,7 @@ class RemotePlayDirectoryClient {
     String deviceName = '',
     String mode = 'screen_idle',
     WatchdogRegion region = const WatchdogRegion(),
+    String windowTitle = '',
     int idleSeconds = 180,
     String processName = '',
     String note = '',
@@ -703,6 +707,7 @@ class RemotePlayDirectoryClient {
             'device_name': deviceName,
             'mode': mode,
             'region': region.toJson(),
+            'window_title': windowTitle,
             'idle_seconds': idleSeconds,
             'process_name': processName,
             'note': note,
@@ -823,6 +828,72 @@ class RemotePlayDirectoryClient {
                   .toList()
               : const <WatchdogAlertItem>[];
           return WatchdogAlertsPollResult(latestId: latest, alerts: list);
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Future<bool> reportWatchdogWindows({
+    required String token,
+    required String deviceId,
+    required List<String> titles,
+  }) async {
+    if (token.trim().isEmpty || deviceId.trim().isEmpty) return false;
+    final windows = titles
+        .map((t) => t.trim())
+        .where((t) => t.isNotEmpty)
+        .take(24)
+        .map((t) => {'title': t})
+        .toList();
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _postJson(
+          '$base/api/rp/watchdog/windows',
+          {
+            'device_id': deviceId.trim(),
+            'windows': windows,
+          },
+          bearerToken: token,
+          timeout: const Duration(seconds: 4),
+        );
+        if (resp.statusCode != 200) continue;
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map && decoded['ok'] == true) {
+          _activeBaseUrl = base;
+          return true;
+        }
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  static Future<List<String>?> listWatchdogWindows({
+    required String token,
+    required String deviceId,
+  }) async {
+    if (token.trim().isEmpty || deviceId.trim().isEmpty) return null;
+    final q = Uri.encodeQueryComponent(deviceId.trim());
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _getJson(
+          '$base/api/rp/watchdog/windows?device_id=$q',
+          bearerToken: token,
+          timeout: const Duration(seconds: 4),
+        );
+        if (resp.statusCode != 200) continue;
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map && decoded['ok'] == true) {
+          _activeBaseUrl = base;
+          final raw = decoded['windows'];
+          if (raw is List) {
+            return raw
+                .whereType<Map>()
+                .map((e) => (e['title'] ?? '').toString().trim())
+                .where((t) => t.isNotEmpty)
+                .toList();
+          }
+          return const [];
         }
       } catch (_) {}
     }

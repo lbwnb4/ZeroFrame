@@ -195,6 +195,7 @@ func (s *DirectoryServer) Handler() http.Handler {
 	mux.HandleFunc("/api/rp/watchdog/tasks", s.handleWatchdogTasks)
 	mux.HandleFunc("/api/rp/watchdog/alert", s.handleWatchdogAlert)
 	mux.HandleFunc("/api/rp/watchdog/alerts", s.handleWatchdogAlerts)
+	mux.HandleFunc("/api/rp/watchdog/windows", s.handleWatchdogWindows)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			writeJSON(w, http.StatusNoContent, nil)

@@ -104,4 +104,22 @@ func TestWatchdogTaskAndAlertFlow(t *testing.T) {
 	if latestID != 1 || len(pollResp2["alerts"].([]any)) != 0 {
 		t.Fatalf("expected 0 new alerts after cursor advance, got latest=%d %v", latestID, pollResp2)
 	}
+
+	// Host reports open windows and client queries them.
+	rec, _ = doReq(http.MethodPost, "/api/rp/watchdog/windows", token, map[string]any{
+		"device_id": "100001",
+		"windows": []map[string]any{
+			{"title": "Windows PowerShell"},
+			{"title": "Visual Studio Code"},
+			{"title": "Windows PowerShell"},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("post windows failed: %d", rec.Code)
+	}
+	rec, winResp := doReq(http.MethodGet, "/api/rp/watchdog/windows?device_id=100001", token, nil)
+	wins := winResp["windows"].([]any)
+	if rec.Code != http.StatusOK || len(wins) != 2 {
+		t.Fatalf("expected 2 deduplicated windows, got %d %v", rec.Code, winResp)
+	}
 }
