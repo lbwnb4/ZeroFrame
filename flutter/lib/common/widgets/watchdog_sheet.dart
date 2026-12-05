@@ -14,6 +14,7 @@ Future<void> showWatchdogSheet(
   BuildContext context, {
   required String deviceId,
   required String deviceName,
+  bool restoreDisableSoftKeyboard = false,
 }) async {
   final svc = ScreenWatchdogService.instance;
   svc.markAlertsRead();
@@ -36,26 +37,35 @@ Future<void> showWatchdogSheet(
       ),
     );
   } else {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetCtx) => Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.of(sheetCtx).viewInsets.bottom,
-        ),
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.of(sheetCtx).size.height * 0.85,
+    if (!isWeb && isAndroid) {
+      await gFFI.invokeMethod('enable_soft_keyboard', true);
+    }
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        builder: (sheetCtx) => Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.of(sheetCtx).viewInsets.bottom,
           ),
-          child: _WatchdogPanel(
-            deviceId: deviceId,
-            deviceName: deviceName,
-            isBottomSheet: true,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.of(sheetCtx).size.height * 0.85,
+            ),
+            child: _WatchdogPanel(
+              deviceId: deviceId,
+              deviceName: deviceName,
+              isBottomSheet: true,
+            ),
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      if (!isWeb && isAndroid && restoreDisableSoftKeyboard) {
+        await gFFI.invokeMethod('enable_soft_keyboard', false);
+      }
+    }
   }
 }
 

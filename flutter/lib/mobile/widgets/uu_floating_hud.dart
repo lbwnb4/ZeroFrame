@@ -823,6 +823,7 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
               context,
               deviceId: widget.peerId,
               deviceName: peerTitle,
+              restoreDisableSoftKeyboard: !widget.virtualKeyboardOpen,
             );
           },
         ),
