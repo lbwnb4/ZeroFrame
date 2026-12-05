@@ -10,6 +10,10 @@ package com.carriez.flutter_hbb
 import ffi.FFI
 
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -42,6 +46,7 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
+import androidx.core.app.NotificationCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import com.hjq.permissions.XXPermissions
@@ -473,6 +478,54 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun showWatchdogNotification(title: String, body: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channelId = "zeroframe_watchdog"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    channelId,
+                    "零帧远控 · 智能盯屏提醒",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "电脑画面变化、静止超时或进程结束提醒"
+                    enableVibration(true)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val launchIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pi = PendingIntent.getActivity(
+                this,
+                (System.currentTimeMillis() and 0x7FFF).toInt(),
+                launchIntent,
+                pendingFlags
+            )
+            val notification = NotificationCompat.Builder(this, channelId)
+                .setSmallIcon(R.mipmap.ic_stat_logo)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setDefaults(Notification.DEFAULT_ALL)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify((System.currentTimeMillis() % 100000).toInt() + 2000, notification)
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to show watchdog notification: ${e.message}", e)
+        }
+    }
+
     private fun initFlutterChannel(flutterMethodChannel: MethodChannel, textures: TextureRegistry) {
         flutterMethodChannel.setMethodCallHandler { call, result ->
             if (documentPicker.handle(call, result)) return@setMethodCallHandler
@@ -545,6 +598,24 @@ class MainActivity : FlutterActivity() {
                     val id = (call.arguments as? Number)?.toLong()
                     if (id == NATIVE_DIRECT_SURFACE_ID || id == remoteDecodeTexture?.id()) {
                         releaseRemoteDecodeTexture()
+                    }
+                    result.success(true)
+                }
+                "show_local_notification" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val title = (args?.get("title") as? String)?.trim().orEmpty()
+                        .ifEmpty { "ZeroFrame 智能盯屏提醒" }
+                    val body = (args?.get("body") as? String)?.trim().orEmpty()
+                    if (body.isNotEmpty()) {
+                        showWatchdogNotification(title, body)
+                    }
+                    result.success(true)
+                }
+                "request_notification_permission" -> {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        XXPermissions.with(this)
+                            .permission("android.permission.POST_NOTIFICATIONS")
+                            .request { _, _ -> }
                     }
                     result.success(true)
                 }

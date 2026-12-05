@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -66,6 +66,118 @@ class RelayHeartbeatResult {
   final bool revoked;
   final String reason;
   final String message;
+}
+
+class WatchdogRegion {
+  const WatchdogRegion({
+    this.x = 0,
+    this.y = 0,
+    this.w = 1,
+    this.h = 1,
+  });
+
+  final double x;
+  final double y;
+  final double w;
+  final double h;
+
+  Map<String, dynamic> toJson() => {'x': x, 'y': y, 'w': w, 'h': h};
+
+  factory WatchdogRegion.fromJson(dynamic raw) {
+    if (raw is! Map) return const WatchdogRegion();
+    return WatchdogRegion(
+      x: (raw['x'] as num?)?.toDouble() ?? 0,
+      y: (raw['y'] as num?)?.toDouble() ?? 0,
+      w: (raw['w'] as num?)?.toDouble() ?? 1,
+      h: (raw['h'] as num?)?.toDouble() ?? 1,
+    );
+  }
+}
+
+class WatchdogTaskItem {
+  const WatchdogTaskItem({
+    required this.taskId,
+    required this.deviceId,
+    required this.deviceName,
+    required this.mode,
+    required this.region,
+    required this.idleSeconds,
+    required this.processName,
+    required this.note,
+    required this.active,
+    required this.createdAt,
+  });
+
+  final String taskId;
+  final String deviceId;
+  final String deviceName;
+  final String mode;
+  final WatchdogRegion region;
+  final int idleSeconds;
+  final String processName;
+  final String note;
+  final bool active;
+  final int createdAt;
+
+  factory WatchdogTaskItem.fromJson(Map<dynamic, dynamic> raw) {
+    return WatchdogTaskItem(
+      taskId: (raw['task_id'] ?? '').toString(),
+      deviceId: (raw['device_id'] ?? '').toString(),
+      deviceName: (raw['device_name'] ?? '').toString(),
+      mode: (raw['mode'] ?? '').toString(),
+      region: WatchdogRegion.fromJson(raw['region']),
+      idleSeconds: (raw['idle_seconds'] as num?)?.toInt() ?? 120,
+      processName: (raw['process_name'] ?? '').toString(),
+      note: (raw['note'] ?? '').toString(),
+      active: raw['active'] == true,
+      createdAt: (raw['created_at'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class WatchdogAlertItem {
+  const WatchdogAlertItem({
+    required this.id,
+    required this.taskId,
+    required this.deviceId,
+    required this.deviceName,
+    required this.mode,
+    required this.title,
+    required this.body,
+    required this.createdAt,
+  });
+
+  final int id;
+  final String taskId;
+  final String deviceId;
+  final String deviceName;
+  final String mode;
+  final String title;
+  final String body;
+  final int createdAt;
+
+  factory WatchdogAlertItem.fromJson(Map<dynamic, dynamic> raw) {
+    return WatchdogAlertItem(
+      id: (raw['id'] as num?)?.toInt() ?? 0,
+      taskId: (raw['task_id'] ?? '').toString(),
+      deviceId: (raw['device_id'] ?? '').toString(),
+      deviceName: (raw['device_name'] ?? '').toString(),
+      mode: (raw['mode'] ?? '').toString(),
+      title: (raw['title'] ?? '').toString(),
+      body: (raw['body'] ?? '').toString(),
+      createdAt: (raw['created_at'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class WatchdogAlertsPollResult {
+  const WatchdogAlertsPollResult({
+    required this.latestId,
+    required this.alerts,
+  });
+
+  final int latestId;
+  final List<WatchdogAlertItem> alerts;
 }
 
 class RemotePlayDirectoryClient {
@@ -200,6 +312,36 @@ class RemotePlayDirectoryClient {
         req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearerToken');
       }
       req.add(utf8.encode(jsonEncode(payload)));
+      final resp = await req.close().timeout(timeout);
+      final body = await resp.transform(utf8.decoder).join().timeout(timeout);
+      return (statusCode: resp.statusCode, body: body);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<({int statusCode, String body})> _getJson(
+    String url, {
+    String? bearerToken,
+    Duration timeout = _timeout,
+  }) async {
+    final uri = Uri.parse(url);
+    final addresses =
+        !kIsWeb && Platform.isWindows ? await _physicalIpv4Addresses() : null;
+    if (addresses != null && addresses.isEmpty) {
+      throw const SocketException('No physical IPv4 network available');
+    }
+    final client = HttpClient()..connectionTimeout = timeout;
+    client.findProxy = (_) => 'DIRECT';
+    if (addresses != null) {
+      client.connectionFactory = (targetUri, _, __) async =>
+          _connectPhysical(targetUri, addresses, timeout);
+    }
+    try {
+      final req = await client.getUrl(uri).timeout(timeout);
+      if (bearerToken != null && bearerToken.isNotEmpty) {
+        req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearerToken');
+      }
       final resp = await req.close().timeout(timeout);
       final body = await resp.transform(utf8.decoder).join().timeout(timeout);
       return (statusCode: resp.statusCode, body: body);
@@ -535,5 +677,154 @@ class RemotePlayDirectoryClient {
         timeout: const Duration(seconds: 2),
       );
     } catch (_) {}
+  }
+
+  static Future<List<WatchdogTaskItem>?> upsertWatchdogTask({
+    required String token,
+    String taskId = '',
+    required String deviceId,
+    String deviceName = '',
+    String mode = 'screen_idle',
+    WatchdogRegion region = const WatchdogRegion(),
+    int idleSeconds = 180,
+    String processName = '',
+    String note = '',
+    required bool active,
+  }) async {
+    if (token.trim().isEmpty) return null;
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _postJson(
+          '$base/api/rp/watchdog/task',
+          {
+            'task_id': taskId,
+            'device_id': deviceId,
+            'device_name': deviceName,
+            'mode': mode,
+            'region': region.toJson(),
+            'idle_seconds': idleSeconds,
+            'process_name': processName,
+            'note': note,
+            'active': active,
+          },
+          bearerToken: token,
+          timeout: const Duration(seconds: 5),
+        );
+        if (resp.statusCode != 200) continue;
+        final body = jsonDecode(resp.body);
+        if (body is Map && body['ok'] == true) {
+          _activeBaseUrl = base;
+          final rawTasks = body['tasks'];
+          if (rawTasks is List) {
+            return rawTasks
+                .whereType<Map>()
+                .map(WatchdogTaskItem.fromJson)
+                .toList();
+          }
+          return const [];
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Future<List<WatchdogTaskItem>?> listWatchdogTasks({
+    required String token,
+    String deviceId = '',
+  }) async {
+    if (token.trim().isEmpty) return null;
+    final query = deviceId.trim().isEmpty
+        ? ''
+        : '?device_id=${Uri.encodeQueryComponent(deviceId.trim())}';
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _getJson(
+          '$base/api/rp/watchdog/tasks$query',
+          bearerToken: token,
+          timeout: const Duration(seconds: 4),
+        );
+        if (resp.statusCode != 200) continue;
+        final body = jsonDecode(resp.body);
+        if (body is Map && body['ok'] == true) {
+          _activeBaseUrl = base;
+          final rawTasks = body['tasks'];
+          if (rawTasks is List) {
+            return rawTasks
+                .whereType<Map>()
+                .map(WatchdogTaskItem.fromJson)
+                .toList();
+          }
+          return const [];
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Future<WatchdogAlertItem?> pushWatchdogAlert({
+    required String token,
+    String taskId = '',
+    required String deviceId,
+    required String deviceName,
+    required String mode,
+    required String title,
+    required String body,
+  }) async {
+    if (token.trim().isEmpty) return null;
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _postJson(
+          '$base/api/rp/watchdog/alert',
+          {
+            'task_id': taskId,
+            'device_id': deviceId,
+            'device_name': deviceName,
+            'mode': mode,
+            'title': title,
+            'body': body,
+          },
+          bearerToken: token,
+          timeout: const Duration(seconds: 5),
+        );
+        if (resp.statusCode != 200) continue;
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map && decoded['ok'] == true && decoded['alert'] is Map) {
+          _activeBaseUrl = base;
+          return WatchdogAlertItem.fromJson(decoded['alert'] as Map);
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  static Future<WatchdogAlertsPollResult?> pollWatchdogAlerts({
+    required String token,
+    required int sinceId,
+  }) async {
+    if (token.trim().isEmpty) return null;
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _getJson(
+          '$base/api/rp/watchdog/alerts?since_id=$sinceId',
+          bearerToken: token,
+          timeout: const Duration(seconds: 4),
+        );
+        if (resp.statusCode != 200) continue;
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map && decoded['ok'] == true) {
+          _activeBaseUrl = base;
+          final latest = (decoded['latest_id'] as num?)?.toInt() ?? sinceId;
+          final rawAlerts = decoded['alerts'];
+          final list = rawAlerts is List
+              ? rawAlerts
+                  .whereType<Map>()
+                  .map(WatchdogAlertItem.fromJson)
+                  .toList()
+              : const <WatchdogAlertItem>[];
+          return WatchdogAlertsPollResult(latestId: latest, alerts: list);
+        }
+      } catch (_) {}
+    }
+    return null;
   }
 }

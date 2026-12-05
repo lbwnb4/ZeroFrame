@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/watchdog_sheet.dart';
 import 'package:flutter_hbb/common/wireless_display_mode.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
@@ -809,6 +810,22 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
           setState(() => _showQualityMonitor = !_showQualityMonitor);
         },
       ),
+      if (pi.platform == kPeerPlatformWindows)
+        _actionTile(
+          icon: Icons.radar_rounded,
+          label: '智能盯屏',
+          active: false,
+          onTap: () {
+            final peerTitle =
+                pi.hostname.isNotEmpty ? pi.hostname : widget.peerId;
+            Navigator.of(context).pop();
+            showWatchdogSheet(
+              context,
+              deviceId: widget.peerId,
+              deviceName: peerTitle,
+            );
+          },
+        ),
       if (canKeyboard && widget.ffi.ffiModel.pi.features.virtualGamepad)
         _actionTile(
           icon: Icons.sports_esports_rounded,

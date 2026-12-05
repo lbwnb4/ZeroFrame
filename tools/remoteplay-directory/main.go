@@ -66,6 +66,7 @@ type DirectoryServer struct {
 	ipFailures   map[string]*failBucket
 	acctFailures map[string]*failBucket
 	relayQueue   *RelayQueueManager
+	watchdog     *WatchdogStore
 }
 
 func NewDirectoryServer(dataFile string) *DirectoryServer {
@@ -85,6 +86,7 @@ func NewDirectoryServer(dataFile string) *DirectoryServer {
 		ipFailures:   map[string]*failBucket{},
 		acctFailures: map[string]*failBucket{},
 		relayQueue:   NewRelayQueueManager(qCfgFile, os.Getenv("ZEROFRAME_ADMIN_SECRET"), nowFn),
+		watchdog:     NewWatchdogStore(nowFn),
 	}
 	s.load()
 	return s
@@ -189,6 +191,10 @@ func (s *DirectoryServer) Handler() http.Handler {
 	mux.HandleFunc("/api/rp/relay/admin/state", s.handleRelayAdminState)
 	mux.HandleFunc("/api/rp/relay/admin/config", s.handleRelayAdminConfig)
 	mux.HandleFunc("/api/rp/relay/admin/kick", s.handleRelayAdminKick)
+	mux.HandleFunc("/api/rp/watchdog/task", s.handleWatchdogTask)
+	mux.HandleFunc("/api/rp/watchdog/tasks", s.handleWatchdogTasks)
+	mux.HandleFunc("/api/rp/watchdog/alert", s.handleWatchdogAlert)
+	mux.HandleFunc("/api/rp/watchdog/alerts", s.handleWatchdogAlerts)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			writeJSON(w, http.StatusNoContent, nil)

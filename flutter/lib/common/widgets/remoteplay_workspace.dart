@@ -9,6 +9,8 @@ import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/remote_device_policy.dart';
 import 'package:flutter_hbb/common/relay_queue_manager.dart';
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
+import 'package:flutter_hbb/common/screen_watchdog.dart';
+import 'package:flutter_hbb/common/widgets/watchdog_sheet.dart';
 import 'package:flutter_hbb/common/widgets/remoteplay_consent_card.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/server_page.dart' show checkClickTime;
@@ -199,6 +201,7 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
       if (gFFI.userModel.isLogin) {
         unawaited(_refreshDiscoveredAccountPeers(scan: true));
       } else if (mounted) {
+        ScreenWatchdogService.instance.stop();
         setState(() {
           _discoveredAccountPeers = [];
           _directoryAccountPeers = [];
@@ -862,6 +865,11 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
       }
     }
     if (dirToken.isEmpty) return;
+    ScreenWatchdogService.instance.syncAuth(
+      token: dirToken,
+      deviceId: myId,
+      deviceName: RemotePlayDirectoryClient.currentHostname(),
+    );
     final peers = await RemotePlayDirectoryClient.heartbeat(
       token: dirToken,
       deviceId: _deviceIdExpiryStatus(myId) == '已过期' ? '' : myId,
@@ -2140,6 +2148,23 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                   ),
                 ),
                 const SizedBox(width: 8),
+                if (online &&
+                    kind != RemoteDeviceKind.mobile &&
+                    gFFI.userModel.isLogin)
+                  IconButton(
+                    tooltip: '智能盯屏看守',
+                    icon: const Icon(
+                      Icons.radar_rounded,
+                      size: 19,
+                      color: Color(0xff22c55e),
+                    ),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => showWatchdogSheet(
+                      context,
+                      deviceId: peer.id,
+                      deviceName: displayName,
+                    ),
+                  ),
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 9, vertical: 4),

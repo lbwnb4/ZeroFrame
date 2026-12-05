@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
+import 'package:flutter_hbb/common/widgets/watchdog_sheet.dart';
 import 'package:flutter_hbb/common/wireless_display_mode.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/pages/remote_page.dart';
@@ -414,6 +415,20 @@ class _DesktopControlCenterPanelState
                               showToast(turningOn
                                   ? '正在开启隐私屏（被控端黑屏并锁定本地键鼠）'
                                   : '正在关闭隐私屏...');
+                            },
+                          ),
+                        if (pi.platform == kPeerPlatformWindows)
+                          _actionTile(
+                            icon: Icons.radar_rounded,
+                            label: '智能盯屏',
+                            active: false,
+                            onTap: () {
+                              widget.onClose();
+                              showWatchdogSheet(
+                                context,
+                                deviceId: widget.peerId,
+                                deviceName: peerTitle,
+                              );
                             },
                           ),
                         if (canRecord)
