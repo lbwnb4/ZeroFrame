@@ -542,6 +542,7 @@ lazy_static::lazy_static! {
     // Track connections that are currently using relative mouse movement.
     // Used to disable whiteboard/cursor display for all events while in relative mode.
     static ref RELATIVE_MOUSE_CONNS: Arc<Mutex<std::collections::HashSet<i32>>> = Default::default();
+    static ref MOUSE_BUTTONS_DOWN: Arc<Mutex<HashMap<i32, u8>>> = Default::default();
 }
 
 lazy_static::lazy_static! {
@@ -662,6 +663,81 @@ fn is_relative_mouse_active(conn: i32) -> bool {
 #[inline]
 pub(crate) fn clear_relative_mouse_active(conn: i32) {
     set_relative_mouse_active(conn, false);
+}
+
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::Back => 1 << 3,
+        MouseButton::Forward => 1 << 4,
+        _ => 0,
+    }
+}
+
+fn record_mouse_button_in_map(map: &mut HashMap<i32, u8>, conn: i32, button: MouseButton, down: bool) {
+    let bit = mouse_button_bit(button);
+    if bit == 0 {
+        return;
+    }
+    if down {
+        *map.entry(conn).or_insert(0) |= bit;
+    } else if let Some(mask) = map.get_mut(&conn) {
+        *mask &= !bit;
+        if *mask == 0 {
+            map.remove(&conn);
+        }
+    }
+}
+
+fn take_pressed_mouse_buttons_from_map(map: &mut HashMap<i32, u8>, conn: i32) -> Vec<MouseButton> {
+    let Some(mask) = map.remove(&conn) else {
+        return Vec::new();
+    };
+    [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Back,
+        MouseButton::Forward,
+    ]
+    .into_iter()
+    .filter(|&btn| mask & mouse_button_bit(btn) != 0)
+    .collect()
+}
+
+fn record_mouse_button_state(conn: i32, button: MouseButton, down: bool) {
+    if let Ok(mut map) = MOUSE_BUTTONS_DOWN.lock() {
+        record_mouse_button_in_map(&mut map, conn, button, down);
+    }
+}
+
+pub(crate) fn release_input_on_disconnect(conn: i32, release_keys_and_modifiers: bool) {
+    let buttons = MOUSE_BUTTONS_DOWN
+        .lock()
+        .map(|mut map| take_pressed_mouse_buttons_from_map(&mut map, conn))
+        .unwrap_or_default();
+    if !buttons.is_empty() {
+        #[cfg(windows)]
+        crate::platform::windows::try_change_desktop();
+        if let Ok(mut en) = ENIGO.lock() {
+            for button in &buttons {
+                en.mouse_up(*button);
+            }
+        }
+        log::info!(
+            "Released {} stuck mouse button(s) on disconnect of conn {}",
+            buttons.len(),
+            conn
+        );
+    }
+    if release_keys_and_modifiers {
+        #[cfg(windows)]
+        crate::platform::windows::try_change_desktop();
+        fix_key_down_timeout(true);
+        release_device_modifiers();
+    }
 }
 
 static EXITING: AtomicBool = AtomicBool::new(false);
@@ -1412,36 +1488,46 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         }
         MOUSE_TYPE_DOWN => match buttons {
             MOUSE_BUTTON_LEFT => {
+                record_mouse_button_state(conn, MouseButton::Left, true);
                 allow_err!(en.mouse_down(MouseButton::Left));
             }
             MOUSE_BUTTON_RIGHT => {
+                record_mouse_button_state(conn, MouseButton::Right, true);
                 allow_err!(en.mouse_down(MouseButton::Right));
             }
             MOUSE_BUTTON_WHEEL => {
+                record_mouse_button_state(conn, MouseButton::Middle, true);
                 allow_err!(en.mouse_down(MouseButton::Middle));
             }
             MOUSE_BUTTON_BACK => {
+                record_mouse_button_state(conn, MouseButton::Back, true);
                 allow_err!(en.mouse_down(MouseButton::Back));
             }
             MOUSE_BUTTON_FORWARD => {
+                record_mouse_button_state(conn, MouseButton::Forward, true);
                 allow_err!(en.mouse_down(MouseButton::Forward));
             }
             _ => {}
         },
         MOUSE_TYPE_UP => match buttons {
             MOUSE_BUTTON_LEFT => {
+                record_mouse_button_state(conn, MouseButton::Left, false);
                 en.mouse_up(MouseButton::Left);
             }
             MOUSE_BUTTON_RIGHT => {
+                record_mouse_button_state(conn, MouseButton::Right, false);
                 en.mouse_up(MouseButton::Right);
             }
             MOUSE_BUTTON_WHEEL => {
+                record_mouse_button_state(conn, MouseButton::Middle, false);
                 en.mouse_up(MouseButton::Middle);
             }
             MOUSE_BUTTON_BACK => {
+                record_mouse_button_state(conn, MouseButton::Back, false);
                 en.mouse_up(MouseButton::Back);
             }
             MOUSE_BUTTON_FORWARD => {
+                record_mouse_button_state(conn, MouseButton::Forward, false);
                 en.mouse_up(MouseButton::Forward);
             }
             _ => {}
@@ -2878,5 +2964,30 @@ mod peer_abs_sample_tests {
         assert!(s.age_ms < 1_000);
         note_pointer_moved_without_absolute_sample();
         assert_eq!(last_peer_abs_sample(), None);
+    }
+}
+
+#[cfg(test)]
+mod disconnect_input_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn tracks_and_releases_stuck_mouse_buttons_per_connection() {
+        let mut map = HashMap::new();
+        record_mouse_button_in_map(&mut map, 10, MouseButton::Left, true);
+        record_mouse_button_in_map(&mut map, 10, MouseButton::Right, true);
+        record_mouse_button_in_map(&mut map, 20, MouseButton::Middle, true);
+        record_mouse_button_in_map(&mut map, 10, MouseButton::Right, false);
+
+        assert_eq!(
+            take_pressed_mouse_buttons_from_map(&mut map, 10),
+            vec![MouseButton::Left]
+        );
+        assert!(take_pressed_mouse_buttons_from_map(&mut map, 10).is_empty());
+        assert_eq!(
+            take_pressed_mouse_buttons_from_map(&mut map, 20),
+            vec![MouseButton::Middle]
+        );
+        assert!(map.is_empty());
     }
 }

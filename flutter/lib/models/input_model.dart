@@ -1448,13 +1448,30 @@ class InputModel {
     return evt;
   }
 
+  final Set<MouseButtons> _heldMouseButtons = <MouseButtons>{};
+
   /// Send mouse event unconditionally (no permission checks).
   /// Used for side button releases that must go through even if permissions
   /// changed after the matching down was sent.
   Future<void> _sendMouseUnchecked(String type, MouseButtons button) async {
+    if (type == 'down') {
+      _heldMouseButtons.add(button);
+    } else if (type == 'up') {
+      _heldMouseButtons.remove(button);
+    }
     await bind.sessionSendMouse(
         sessionId: sessionId,
         msg: json.encode(modify({'type': type, 'buttons': button.value})));
+  }
+
+  /// Release any mouse buttons left held when app moves to background or loses focus.
+  void releasePressedMouseButtons() {
+    if (_heldMouseButtons.isEmpty) return;
+    final held = _heldMouseButtons.toList();
+    _heldMouseButtons.clear();
+    for (final button in held) {
+      unawaited(_sendMouseUnchecked('up', button).catchError((_) {}));
+    }
   }
 
   /// Send mouse press event.

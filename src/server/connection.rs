@@ -1409,6 +1409,9 @@ impl Connection {
                 }
             }
         }
+        if block_input_mode {
+            let _ = crate::platform::block_input(false);
+        }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
         log::debug!("Input thread exited");
@@ -7545,6 +7548,10 @@ mod raii {
                 .iter()
                 .filter(|c| c.conn_type == AuthConnType::Remote)
                 .count();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if self.1 == AuthConnType::Remote {
+                release_input_on_disconnect(self.0, remote_count == 0);
+            }
             if remote_count == 0 {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {

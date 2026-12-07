@@ -858,6 +858,8 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
           dirToken = loginRes.token;
           await bind.mainSetLocalOption(
               key: kOptionRemotePlayDirectoryToken, value: dirToken);
+          unawaited(bind.mainSetOption(
+              key: kOptionRemotePlayDirectoryToken, value: dirToken));
           if (mounted) {
             setState(() => _directoryAccountPeers = loginRes.devices);
           }
@@ -866,6 +868,10 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
       }
     }
     if (dirToken.isEmpty) return;
+    if (!_configSyncedOnce) {
+      unawaited(bind.mainSetOption(
+          key: kOptionRemotePlayDirectoryToken, value: dirToken));
+    }
     ScreenWatchdogService.instance.syncAuth(
       token: dirToken,
       deviceId: myId,
@@ -2024,6 +2030,12 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                 listenable: _peers,
                 builder: (context, _) {
                   final query = _search.text.trim().toLowerCase();
+                  final onlineIds = <String>{
+                    for (final p in _directoryAccountPeers)
+                      if (p.online && p.id.trim().isNotEmpty) p.id.trim(),
+                    for (final p in gFFI.lanPeersModel.peers)
+                      if (p.id.trim().isNotEmpty) p.id.trim(),
+                  };
                   final peers = _peers.peers.where((p) =>
                       p.id.isNotEmpty &&
                       [p.id, p.hostname, p.alias, p.username]
@@ -2034,8 +2046,10 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                       child: Text(_discovering ? '正在搜索局域网设备' : '没有匹配的设备'),
                     );
                   }
-                  return Column(
-                      children: [for (final peer in peers) _device(peer)]);
+                  return Column(children: [
+                    for (final peer in peers)
+                      _device(peer..online = peer.online || onlineIds.contains(peer.id.trim())),
+                  ]);
                 },
               )
           ],

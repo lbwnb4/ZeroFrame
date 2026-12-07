@@ -10,7 +10,7 @@ pub const LAN_OR_RELAY: bool = cfg!(any(target_os = "windows", target_os = "andr
 
 pub const PRODUCT_NAME: &str = "ZeroFrame";
 pub const PRODUCT_DISPLAY_NAME: &str = "零帧远控";
-pub const PRODUCT_VERSION: &str = "1.3.5";
+pub const PRODUCT_VERSION: &str = "1.3.6";
 pub const PRODUCT_PROTOCOL: &str = "remoteplay/1";
 pub const BUILTIN_RENDEZVOUS_SERVER: &str = match option_env!("ZEROFRAME_RENDEZVOUS_SERVER") {
     Some(v) => v,
@@ -20,6 +20,7 @@ pub const BUILTIN_RELAY_SERVER: &str = match option_env!("ZEROFRAME_RELAY_SERVER
     Some(v) => v,
     None => "your-server.example.com:21117",
 };
+pub const BUILTIN_DIRECTORY_PORT: u16 = 21114;
 pub const BUILTIN_SERVER_KEY: &str = match option_env!("ZEROFRAME_SERVER_KEY") {
     Some(v) => v,
     None => "",
@@ -28,6 +29,7 @@ pub const BUILTIN_API_SERVER: &str = "";
 
 pub const OPTION_ACCOUNT_NAME: &str = "remoteplay-account";
 pub const OPTION_ACCOUNT_TOKEN: &str = "remoteplay-account-token";
+pub const OPTION_DIRECTORY_TOKEN: &str = "remoteplay-directory-token";
 pub const OPTION_CUSTOM_PASSWORD: &str = "remoteplay-custom-password";
 pub const OPTION_CUSTOM_PASSWORD_EXPIRES: &str = "remoteplay-custom-password-expires";
 pub const OPTION_DEVICE_ID_LEASE: &str = "remoteplay-device-id-lease";
@@ -1081,6 +1083,48 @@ mod windows {
         Ok(stream)
     }
 
+    pub async fn connect_raw_tcp(target: &str, ms: u64) -> ResultType<tokio::net::TcpStream> {
+        let adapters = tokio::task::spawn_blocking(adapters).await?;
+        let attempts = adapters
+            .into_iter()
+            .map(|adapter| Box::pin(connect_raw_via(adapter, target, ms)))
+            .collect::<Vec<_>>();
+        hbb_common::anyhow::ensure!(!attempts.is_empty(), "No physical IPv4 network available");
+        let (stream, _) =
+            hbb_common::timeout(ms, hbb_common::futures::future::select_ok(attempts))
+                .await?
+                .with_context(|| format!("Failed to connect to {target} via a physical network"))?;
+        Ok(stream)
+    }
+
+    async fn connect_raw_via(
+        adapter: Adapter,
+        target: &str,
+        ms: u64,
+    ) -> ResultType<tokio::net::TcpStream> {
+        let endpoints = resolve(target, adapter.index, ms).await?;
+        let mut error = anyhow!("No IPv4 address for {target}");
+        for endpoint in endpoints.into_iter().filter(SocketAddr::is_ipv4) {
+            let attempt = async {
+                let socket = TcpSocket::new_v4()?;
+                adapter.pin(&socket)?;
+                socket.set_reuseaddr(true)?;
+                socket.bind(SocketAddr::new(adapter.address.into(), 0))?;
+                let stream = hbb_common::timeout(ms, socket.connect(endpoint)).await??;
+                stream.set_nodelay(true)?;
+                Ok::<_, hbb_common::anyhow::Error>(stream)
+            }
+            .await;
+            match attempt {
+                Ok(stream) => return Ok(stream),
+                Err(err) => error = err,
+            }
+        }
+        Err(error.context(format!(
+            "Failed to connect to {target} via the physical network"
+        )))
+    }
+
     async fn connect_via(
         adapter: Adapter,
         target: &str,
@@ -1298,4 +1342,108 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn derives_directory_server_addr_from_rendezvous_host() {
+        assert_eq!(
+            directory_server_addr("192.0.2.10:21116").as_deref(),
+            Some("192.0.2.10:21114")
+        );
+        assert_eq!(
+            directory_server_addr("example.com").as_deref(),
+            Some("example.com:21114")
+        );
+        assert_eq!(directory_server_addr(""), None);
+    }
+}
+
+pub fn directory_server_addr(rendezvous: &str) -> Option<String> {
+    let trimmed = rendezvous.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = trimmed
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(trimmed)
+        .trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{host}:{BUILTIN_DIRECTORY_PORT}"))
+}
+
+#[cfg(target_os = "windows")]
+pub fn spawn_background_directory_heartbeat() {
+    use hbb_common::{
+        config::Config,
+        tokio::{
+            self,
+            io::{AsyncReadExt, AsyncWriteExt},
+        },
+    };
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    if !LAN_OR_RELAY {
+        return;
+    }
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    tokio::spawn(async move {
+        const LOG_INTERVAL: Duration = Duration::from_secs(60);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(20));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let token = Config::get_option(OPTION_DIRECTORY_TOKEN).trim().to_owned();
+            if token.is_empty() {
+                continue;
+            }
+            let device_id = Config::get_id().trim().to_owned();
+            if device_id.is_empty()
+                || is_expired(&Config::get_option(OPTION_DEVICE_ID_LEASE), now_unix_secs())
+            {
+                continue;
+            }
+            let Some(target) = directory_server_addr(BUILTIN_RENDEZVOUS_SERVER) else {
+                continue;
+            };
+            let hostname = std::env::var("COMPUTERNAME").unwrap_or_default();
+            let body = serde_json::json!({
+                "device_id": device_id,
+                "hostname": hostname.trim(),
+                "platform": "Windows",
+            })
+            .to_string();
+            let req = format!(
+                "POST /api/rp/heartbeat HTTP/1.1\r\nHost: {target}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let res: ResultType<()> = async {
+                let mut stream = windows::connect_raw_tcp(&target, 5_000).await?;
+                hbb_common::timeout(5_000, stream.write_all(req.as_bytes())).await??;
+                let mut buf = [0u8; 128];
+                let _ = hbb_common::timeout(3_000, stream.read(&mut buf)).await;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = res {
+                hbb_common::throttled_log!(
+                    LOG_INTERVAL,
+                    debug,
+                    "Background directory heartbeat failed: {err}"
+                );
+            }
+        }
+    });
 }

@@ -23,12 +23,13 @@ use winapi::{
         winuser::{
             CreateWindowExA, DefWindowProcA, DestroyWindow, DispatchMessageA, FillRect,
             GetClientRect, GetMessageA, IsWindowVisible, KillTimer, PostMessageA,
-            PostThreadMessageA, RegisterClassExA, SetLayeredWindowAttributes, SetTimer,
-            SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT,
-            HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND,
-            WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WM_TIMER, WNDCLASSEXA, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            PostQuitMessage, PostThreadMessageA, RegisterClassExA, SetLayeredWindowAttributes,
+            SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+            HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE,
+            WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WM_TIMER, WNDCLASSEXA,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
         },
     },
 };
@@ -311,6 +312,7 @@ unsafe extern "system" fn privacy_wnd_proc(
         WM_CLOSE => {
             KillTimer(hwnd, TOPMOST_TIMER_ID);
             ShowWindow(hwnd, SW_HIDE);
+            PostQuitMessage(0);
             0
         }
         _ => DefWindowProcA(hwnd, msg, wparam, lparam),

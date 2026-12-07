@@ -365,7 +365,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      inputModel.releasePressedMouseButtons();
+      inputModel.enterOrLeave(false);
+    } else if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
       _restoreImmersiveAndCanvas(delayMs: 180);
       if (isAndroid &&

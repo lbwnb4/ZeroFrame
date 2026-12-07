@@ -139,16 +139,23 @@ class UserModel {
   Future<void> syncAccountToServerConfig({
     String? accountName,
     String? accessToken,
+    String? directoryToken,
   }) async {
     final normalizedName = (accountName ?? userName.value).trim().toLowerCase();
     final token = (accessToken ??
             bind.mainGetLocalOption(key: kOptionRemotePlayAccountToken))
+        .trim();
+    final dirToken = (directoryToken ??
+            bind.mainGetLocalOption(key: kOptionRemotePlayDirectoryToken))
         .trim();
     try {
       await bind.mainSetOption(
           key: kOptionRemotePlayAccount, value: normalizedName);
       await bind.mainSetOption(
           key: kOptionRemotePlayAccountToken, value: token);
+      await bind.mainSetOption(
+          key: kOptionRemotePlayDirectoryToken,
+          value: normalizedName.isEmpty ? '' : dirToken);
     } catch (e) {
       debugPrint('Failed to sync account to server config: $e');
     }
@@ -178,7 +185,8 @@ class UserModel {
     await bind.mainSetLocalOption(
         key: kOptionRemotePlayDirectoryToken, value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
-    await syncAccountToServerConfig(accountName: '', accessToken: '');
+    await syncAccountToServerConfig(
+        accountName: '', accessToken: '', directoryToken: '');
     if (resetOther) {
       await gFFI.abModel.reset();
       await gFFI.groupModel.reset();
@@ -236,6 +244,7 @@ class UserModel {
     await syncAccountToServerConfig(
       accountName: normalizedAccount,
       accessToken: trimmedPassword,
+      directoryToken: directoryToken.trim(),
     );
   }
 

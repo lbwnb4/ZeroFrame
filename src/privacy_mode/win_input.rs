@@ -2,6 +2,7 @@ use hbb_common::{allow_err, bail, lazy_static, log, ResultType};
 use std::{
     io::Error,
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{channel, Sender},
         Mutex,
     },
@@ -24,6 +25,7 @@ const WM_USER_EXIT_HOOK: u32 = WM_USER + 1;
 lazy_static::lazy_static! {
     static ref CUR_HOOK_THREAD_ID: Mutex<DWORD> = Mutex::new(0);
 }
+static EXITING_PRIVACY_VIA_HOTKEY: AtomicBool = AtomicBool::new(false);
 
 fn do_hook(tx: Sender<String>) -> ResultType<(HHOOK, HHOOK)> {
     let invalid_ret = (0 as HHOOK, 0 as HHOOK);
@@ -216,18 +218,27 @@ pub extern "system" fn privacy_mode_hook_keyboard(
                         return 1;
                     }
 
-                    // NOTE: GetKeyboardState may not work well...
-
-                    // Check if Ctrl + P is pressed
-                    let cltr_down = (GetKeyState(VK_CONTROL) as u16) & (0x8000 as u16) > 0;
+                    // Check if Ctrl + P is pressed (use GetAsyncKeyState since hook thread has no focused window)
+                    let cltr_down = ((GetAsyncKeyState(VK_CONTROL) as u16) & 0x8000) != 0
+                        || ((GetKeyState(VK_CONTROL) as u16) & 0x8000) != 0;
                     let key = LOBYTE((*ks).vkCode as _);
                     if cltr_down && (key == 'p' as u8 || key == 'P' as u8) {
-                        // Ctrl + P is pressed, turn off privacy mode
-                        if let Some(Err(e)) = super::turn_off_privacy(
-                            super::INVALID_PRIVACY_MODE_CONN_ID,
-                            Some(super::PrivacyModeState::OffByPeer),
-                        ) {
-                            log::error!("Failed to off_privacy {}", e);
+                        // Dispatch off the low-level hook thread so locks/joins/IPC never stall input hooks.
+                        if EXITING_PRIVACY_VIA_HOTKEY
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            let _ = std::thread::Builder::new()
+                                .name("privacy-hotkey-exit".to_owned())
+                                .spawn(|| {
+                                    if let Some(Err(e)) = super::turn_off_privacy(
+                                        super::INVALID_PRIVACY_MODE_CONN_ID,
+                                        Some(super::PrivacyModeState::OffByPeer),
+                                    ) {
+                                        log::error!("Failed to off_privacy {}", e);
+                                    }
+                                    EXITING_PRIVACY_VIA_HOTKEY.store(false, Ordering::SeqCst);
+                                });
                         }
                     }
                 }
@@ -255,7 +266,7 @@ pub extern "system" fn privacy_mode_hook_mouse(
         }
     }
 
-    let ms = l_param as PMOUSEHOOKSTRUCT;
+    let ms = l_param as PMSLLHOOKSTRUCT;
     unsafe {
         if (*ms).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE {
             return 1;
