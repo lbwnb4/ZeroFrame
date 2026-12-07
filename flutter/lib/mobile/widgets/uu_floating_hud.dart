@@ -778,9 +778,6 @@ class _UuControlCenterSheetState extends State<_UuControlCenterSheet> {
               implKey: key,
               on: turningOn,
             );
-            showToast(turningOn
-                ? '正在开启隐私屏（被控端黑屏并锁定本地键鼠）'
-                : '正在关闭隐私屏...');
           },
         ),
       _actionTile(

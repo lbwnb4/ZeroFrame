@@ -1018,9 +1018,19 @@ class FfiModel with ChangeNotifier {
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
     } else if (title == 'Privacy mode') {
-      final hasRetry = evt['hasRetry'] == 'true';
-      showPrivacyFailedDialog(
-          sessionId, type, title, text, link, hasRetry, dialogManager);
+      final toastText = formatPrivacyModeToastMessage(text, translate);
+      if (toastText != null) {
+        BotToast.showText(
+          text: toastText,
+          duration: const Duration(seconds: 2),
+          clickClose: true,
+          onlyOne: true,
+        );
+      } else {
+        final hasRetry = evt['hasRetry'] == 'true';
+        showPrivacyFailedDialog(
+            sessionId, type, title, text, link, hasRetry, dialogManager);
+      }
     } else {
       var hasRetry = evt['hasRetry'] == 'true';
       final isExplicitOffline =
@@ -4875,4 +4885,17 @@ Future<void> initializeCursorAndCanvas(FFI ffi) async {
 
 clearWaitingForImage(OverlayDialogManager? dialogManager, SessionID sessionId) {
   dialogManager?.dismissByTag('$sessionId-waiting-for-image');
+}
+
+String? formatPrivacyModeToastMessage(
+  String text,
+  String Function(String) tr,
+) {
+  if (text == 'Enter privacy mode' || text == 'Exit privacy mode') {
+    return tr(text);
+  }
+  if (text == 'Peer exit' || text == 'Turned off') {
+    return '${tr('Privacy mode')}: ${tr(text)}';
+  }
+  return null;
 }
