@@ -21,6 +21,8 @@ mod win_input;
 #[cfg(windows)]
 pub mod win_mag;
 #[cfg(windows)]
+mod win_native_overlay;
+#[cfg(windows)]
 pub mod win_topmost_window;
 
 #[cfg(target_os = "macos")]

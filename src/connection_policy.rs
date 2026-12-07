@@ -10,7 +10,7 @@ pub const LAN_OR_RELAY: bool = cfg!(any(target_os = "windows", target_os = "andr
 
 pub const PRODUCT_NAME: &str = "ZeroFrame";
 pub const PRODUCT_DISPLAY_NAME: &str = "零帧远控";
-pub const PRODUCT_VERSION: &str = "1.3.3";
+pub const PRODUCT_VERSION: &str = "1.3.4";
 pub const PRODUCT_PROTOCOL: &str = "remoteplay/1";
 pub const BUILTIN_RENDEZVOUS_SERVER: &str = match option_env!("ZEROFRAME_RENDEZVOUS_SERVER") {
     Some(v) => v,

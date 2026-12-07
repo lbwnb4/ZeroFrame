@@ -37,8 +37,8 @@ pub(super) const PRIVACY_WINDOW_NAME: &'static str = "RustDeskPrivacyWindow";
 const PRIVACY_WINDOW_WAIT_MILLIS: u128 = 1_000;
 const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
 const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
-const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
-const WM_RUSTDESK_HIDE_WINDOWS: u32 = WM_APP + 4;
+pub(super) const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
+pub(super) const WM_RUSTDESK_HIDE_WINDOWS: u32 = WM_APP + 4;
 
 struct WindowHandlers {
     hthread: u64,
@@ -75,6 +75,7 @@ pub struct PrivacyModeImpl {
     impl_key: String,
     conn_id: i32,
     handlers: WindowHandlers,
+    native_overlay: Option<super::win_native_overlay::NativeOverlayHandle>,
     hwnd: u64,
 }
 
@@ -98,15 +99,35 @@ impl PrivacyMode for PrivacyModeImpl {
         }
 
         let exe_file = std::env::current_exe()?;
-        if let Some(cur_dir) = exe_file.parent() {
-            if !cur_dir.join("WindowInjection.dll").exists() {
-                return Ok(false);
-            }
+        let has_injection_dll = if let Some(cur_dir) = exe_file.parent() {
+            cur_dir.join("WindowInjection.dll").exists()
         } else {
             bail!(
                 "Invalid exe parent for {}",
                 exe_file.to_string_lossy().as_ref()
             );
+        };
+
+        if !has_injection_dll {
+            if self.impl_key != super::PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE {
+                return Ok(false);
+            }
+            let need_start = self
+                .native_overlay
+                .as_ref()
+                .map(|h| !h.is_running())
+                .unwrap_or(true);
+            if need_start {
+                log::info!("turn_on_privacy, using native WDA_EXCLUDEFROMCAPTURE overlay");
+                let rects = get_monitor_rects()?;
+                self.native_overlay =
+                    Some(super::win_native_overlay::NativeOverlayHandle::start(rects)?);
+            }
+            if let Err(e) = self.show_privacy_windows(conn_id, true) {
+                self.stop();
+                return Err(e);
+            }
+            return Ok(true);
         }
 
         let should_start_broker = self.handlers.is_default();
@@ -132,7 +153,7 @@ impl PrivacyMode for PrivacyModeImpl {
         super::win_input::unhook()?;
         let hwnds = find_privacy_hwnds()?;
         let hide_result = set_privacy_windows_visible(&hwnds, false);
-        if hide_result.is_err() {
+        if hide_result.is_err() || self.native_overlay.is_some() {
             self.stop();
         }
 
@@ -147,7 +168,7 @@ impl PrivacyMode for PrivacyModeImpl {
                     allow_err!(super::set_privacy_mode_state(
                         conn_id,
                         state,
-                        PRIVACY_MODE_IMPL.to_string(),
+                        self.impl_key.clone(),
                         1_000
                     ));
                 }
@@ -179,6 +200,7 @@ impl PrivacyModeImpl {
                 hthread: 0,
                 hprocess: 0,
             },
+            native_overlay: None,
             hwnd: 0,
         }
     }
@@ -326,6 +348,9 @@ impl PrivacyModeImpl {
 
     #[inline]
     pub fn stop(&mut self) {
+        if let Some(mut overlay) = self.native_overlay.take() {
+            overlay.stop();
+        }
         self.handlers.reset();
     }
 

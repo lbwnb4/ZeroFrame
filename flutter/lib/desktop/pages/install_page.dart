@@ -190,7 +190,7 @@ class _ZeroFrameInstallWizardState extends State<_ZeroFrameInstallWizard>
               Icon(Icons.check_circle, color: _lime, size: 14),
               SizedBox(width: 6),
               Text(
-                'ZeroFrame v1.3.3 · Windows x64',
+                'ZeroFrame v1.3.4 · Windows x64',
                 style: TextStyle(
                   color: Color(0xFF9EAAA2),
                   fontSize: 11.5,
