@@ -9,8 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 pub const LAN_OR_RELAY: bool = cfg!(any(target_os = "windows", target_os = "android"));
 
 pub const PRODUCT_NAME: &str = "ZeroFrame";
-pub const PRODUCT_DISPLAY_NAME: &str = "闆跺抚杩滄帶";
-pub const PRODUCT_VERSION: &str = "1.3.7";
+pub const PRODUCT_DISPLAY_NAME: &str = "闂嗚泛鎶氭潻婊勫付";
+pub const PRODUCT_VERSION: &str = "1.3.8";
 pub const PRODUCT_PROTOCOL: &str = "remoteplay/1";
 pub const BUILTIN_RENDEZVOUS_SERVER: &str = match option_env!("ZEROFRAME_RENDEZVOUS_SERVER") {
     Some(v) => v,
@@ -1198,7 +1198,7 @@ mod tests {
         assert!(valid_device_id("01234567"));
         assert!(!valid_device_id("1234567"));
         assert!(!valid_device_id("1234567a"));
-        assert!(!valid_device_id("锛戯紥锛擄紨锛曪紪锛楋紭"));
+        assert!(!valid_device_id("閿涙埊绱ラ敍鎿勭川閿涙洩绱敍妤嬬喘"));
         assert!(device_id_active_at("01234567:200", "01234567", 199));
         assert!(!device_id_active_at("01234567:200", "01234567", 200));
         assert!(!device_id_active_at("01234567:0", "12345678", 200));
