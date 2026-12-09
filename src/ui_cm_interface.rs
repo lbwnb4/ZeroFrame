@@ -42,7 +42,7 @@ use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         RwLock,
     },
 };
@@ -176,6 +176,18 @@ lazy_static::lazy_static! {
 }
 
 static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
+#[cfg(target_os = "windows")]
+pub const BG_CM_IPC_POSTFIX: &str = "_cm_bg";
+#[cfg(target_os = "windows")]
+static BG_CM_IPC_HEADLESS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+pub fn is_cm_file_clipboard_active() -> bool {
+    matches!(
+        *crate::ui_interface::IS_FILE_TRANSFER_ENABLED.lock().unwrap(),
+        Some(true)
+    ) || CLIENTS.read().unwrap().values().any(|c| !c.disconnected)
+}
 
 #[derive(Clone)]
 pub struct ConnectionManager<T: InvokeUiCM> {
@@ -282,7 +294,11 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
 
     fn remove_connection(&self, id: i32, close: bool) {
-        if close {
+        #[cfg(target_os = "windows")]
+        let should_remove = close || BG_CM_IPC_HEADLESS.load(Ordering::Relaxed);
+        #[cfg(not(target_os = "windows"))]
+        let should_remove = close;
+        if should_remove {
             CLIENTS.write().unwrap().remove(&id);
         } else {
             CLIENTS
@@ -295,6 +311,11 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         #[cfg(target_os = "windows")]
         {
             crate::clipboard::try_empty_clipboard_files(ClipboardSide::Host, id);
+            if BG_CM_IPC_HEADLESS.load(Ordering::Relaxed)
+                && !CLIENTS.read().unwrap().values().any(|c| !c.disconnected)
+            {
+                ContextSend::enable(false);
+            }
         }
 
         #[cfg(any(target_os = "android"))]
@@ -506,6 +527,11 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         let _tx_clip;
         #[cfg(target_os = "windows")]
         if self.conn_id > 0 && is_authorized {
+            if self.file_transfer_enabled {
+                if let Err(e) = ContextSend::make_sure_enabled() {
+                    log::error!("failed to enable clipboard context: {}", e);
+                }
+            }
             log::debug!("Clipboard is enabled from client peer: type 1");
             let conn_id = self.conn_id;
             rx_clip_holder = (
@@ -627,6 +653,14 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardFile(_clip) => {
+                                    if is_authorized
+                                        && self.file_transfer_enabled
+                                        && !ContextSend::is_enabled()
+                                    {
+                                        if let Err(e) = ContextSend::make_sure_enabled() {
+                                            log::error!("failed to restart clipboard context: {}", e);
+                                        }
+                                    }
                                     let is_stopping_allowed = _clip.is_beginning_message();
                                     let is_clipboard_enabled = ContextSend::is_enabled();
                                     let file_transfer_enabled = self.file_transfer_enabled;
@@ -843,18 +877,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[tokio::main(flavor = "current_thread")]
-pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
-    #[cfg(target_os = "windows")]
-    {
-        let enabled = crate::Connection::is_permission_enabled_locally(OPTION_ENABLE_FILE_TRANSFER);
-        let mut lock = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
-            .lock()
-            .unwrap();
-        ContextSend::enable(enabled);
-        *lock = Some(enabled);
-    }
-    match ipc::new_listener("_cm").await {
+async fn run_ipc_listener<T: InvokeUiCM>(cm: ConnectionManager<T>, postfix: &str) {
+    match ipc::new_listener(postfix).await {
         Ok(mut incoming) => {
             while let Some(result) = incoming.next().await {
                 match result {
@@ -872,10 +896,56 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
             }
         }
         Err(err) => {
-            log::error!("Failed to start cm ipc server: {}", err);
+            log::error!("Failed to start cm ipc server ({}): {}", postfix, err);
         }
     }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
+    #[cfg(target_os = "windows")]
+    {
+        let enabled = crate::Connection::is_permission_enabled_locally(OPTION_ENABLE_FILE_TRANSFER);
+        let mut lock = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
+            .lock()
+            .unwrap();
+        ContextSend::enable(enabled);
+        *lock = Some(enabled);
+    }
+    run_ipc_listener(cm, "_cm").await;
     quit_cm();
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct HeadlessCmUi;
+
+#[cfg(target_os = "windows")]
+impl InvokeUiCM for HeadlessCmUi {
+    fn add_connection(&self, _client: &Client) {}
+    fn remove_connection(&self, _id: i32, _close: bool) {}
+    fn new_message(&self, _id: i32, _text: String) {}
+    fn change_theme(&self, _dark: String) {}
+    fn change_language(&self) {}
+    fn show_elevation(&self, _show: bool) {}
+    fn update_voice_call_state(&self, _client: &Client) {}
+    fn file_transfer_log(&self, _action: &str, _log: &str) {}
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::main(flavor = "current_thread")]
+async fn start_headless_ipc_async() {
+    BG_CM_IPC_HEADLESS.store(true, Ordering::Relaxed);
+    let cm = ConnectionManager {
+        ui_handler: HeadlessCmUi,
+    };
+    run_ipc_listener(cm, BG_CM_IPC_POSTFIX).await;
+}
+
+#[cfg(target_os = "windows")]
+pub fn start_headless_ipc() {
+    start_headless_ipc_async();
 }
 
 #[cfg(target_os = "android")]
@@ -1910,5 +1980,28 @@ mod tests {
                 _ => panic!("unexpected data"),
             }
         });
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn cm_file_clipboard_active_tracks_embedded_cm_state() {
+        let mut flag = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
+            .lock()
+            .unwrap();
+        let prev = *flag;
+        *flag = Some(true);
+        drop(flag);
+        assert!(super::is_cm_file_clipboard_active());
+
+        let mut flag = crate::ui_interface::IS_FILE_TRANSFER_ENABLED
+            .lock()
+            .unwrap();
+        *flag = Some(false);
+        drop(flag);
+        assert!(!super::is_cm_file_clipboard_active());
+
+        *crate::ui_interface::IS_FILE_TRANSFER_ENABLED
+            .lock()
+            .unwrap() = prev;
     }
 }

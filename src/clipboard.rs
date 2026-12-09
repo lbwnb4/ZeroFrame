@@ -389,7 +389,18 @@ impl ClipboardContext {
         bail!("Failed to get clipboard formats, clipboard is occupied, {CLIPBOARD_GET_MAX_RETRY} retries failed");
     }
 
+    #[cfg(target_os = "windows")]
+    fn has_windows_file_drop_format() -> bool {
+        unsafe {
+            winapi::um::winuser::IsClipboardFormatAvailable(winapi::um::winuser::CF_HDROP) != 0
+        }
+    }
+
     pub fn get(&mut self, side: ClipboardSide, force: bool) -> ResultType<Vec<ClipboardData>> {
+        #[cfg(target_os = "windows")]
+        if Self::has_windows_file_drop_format() {
+            return Ok(vec![]);
+        }
         let data = self.get_formats_filter(SUPPORTED_FORMATS, side, force)?;
         // We have a separate service named `file-clipboard` to handle file copy-paste.
         // We need to read the file urls because file copy may set the other clipboard formats such as text.

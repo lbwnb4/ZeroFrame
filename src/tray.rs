@@ -134,6 +134,8 @@ fn make_tray() -> hbb_common::ResultType<()> {
         start_query_session_count(ipc_sender.clone());
     });
     #[cfg(windows)]
+    std::thread::spawn(crate::ui_cm_interface::start_headless_ipc);
+    #[cfg(windows)]
     let mut last_click = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     {

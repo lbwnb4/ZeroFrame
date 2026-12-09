@@ -6850,6 +6850,13 @@ async fn start_ipc(
                 stream = Some(s);
                 break;
             }
+            #[cfg(windows)]
+            if let Ok(s) =
+                crate::ipc::connect(1000, crate::ui_cm_interface::BG_CM_IPC_POSTFIX).await
+            {
+                stream = Some(s);
+                break;
+            }
             tokio::select! {
                 msg = rx_to_cm.recv() => {
                     match msg {
