@@ -67,6 +67,7 @@ type DirectoryServer struct {
 	acctFailures map[string]*failBucket
 	relayQueue   *RelayQueueManager
 	watchdog     *WatchdogStore
+	power        *PowerStore
 }
 
 func NewDirectoryServer(dataFile string) *DirectoryServer {
@@ -87,6 +88,7 @@ func NewDirectoryServer(dataFile string) *DirectoryServer {
 		acctFailures: map[string]*failBucket{},
 		relayQueue:   NewRelayQueueManager(qCfgFile, os.Getenv("ZEROFRAME_ADMIN_SECRET"), nowFn),
 		watchdog:     NewWatchdogStore(nowFn),
+		power:        NewPowerStore(nowFn),
 	}
 	s.load()
 	return s
@@ -181,6 +183,8 @@ func (s *DirectoryServer) Handler() http.Handler {
 	mux.HandleFunc("/api/rp/heartbeat", s.handleHeartbeat)
 	mux.HandleFunc("/api/rp/logout", s.handleLogout)
 	mux.HandleFunc("/api/rp/device/delete", s.handleDeleteDevice)
+	mux.HandleFunc("/api/rp/device/power", s.handleDevicePower)
+	mux.HandleFunc("/api/rp/device/power/poll", s.handleDevicePowerPoll)
 	mux.HandleFunc("/api/rp/config", s.handleConfig)
 	mux.HandleFunc("/api/rp/session", s.handleSession)
 	mux.HandleFunc("/api/rp/stats", s.handleStats)

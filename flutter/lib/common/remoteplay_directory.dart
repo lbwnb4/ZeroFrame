@@ -514,6 +514,57 @@ class RemotePlayDirectoryClient {
     } catch (_) {}
   }
 
+  static Future<({bool ok, String error})> sendPowerCommand({
+    required String token,
+    required String deviceId,
+    required String action,
+    String myDeviceId = '',
+  }) async {
+    final trimmedToken = token.trim();
+    final trimmedTarget = deviceId.trim();
+    final normalizedAction = action.trim().toLowerCase();
+    if (trimmedToken.isEmpty) {
+      return (ok: false, error: '登录状态已失效，请重新登录');
+    }
+    if (trimmedTarget.isEmpty) {
+      return (ok: false, error: '目标设备 ID 不能为空');
+    }
+    if (normalizedAction != 'restart' && normalizedAction != 'shutdown') {
+      return (ok: false, error: '不支持的电源操作类型');
+    }
+    String? lastError;
+    for (final base in _candidateUrls()) {
+      try {
+        final resp = await _postJson(
+          '$base/api/rp/device/power',
+          {
+            'device_id': trimmedTarget,
+            'action': normalizedAction,
+            'my_device_id': myDeviceId.trim(),
+          },
+          bearerToken: trimmedToken,
+          timeout: const Duration(seconds: 5),
+        );
+        if (resp.statusCode == 404 && resp.body.trim().isEmpty) continue;
+        final body = jsonDecode(resp.body);
+        if (body is Map) {
+          if (resp.statusCode == 200 && body['ok'] == true) {
+            _activeBaseUrl = base;
+            return (ok: true, error: '');
+          }
+          final errMsg = (body['error'] ?? '').toString().trim();
+          if (errMsg.isNotEmpty) {
+            return (ok: false, error: errMsg);
+          }
+        }
+        lastError = '服务端返回异常 (${resp.statusCode})';
+      } catch (_) {
+        lastError = '无法连接账号服务，请检查网络';
+      }
+    }
+    return (ok: false, error: lastError ?? '发送电源指令失败');
+  }
+
   static Future<List<Peer>?> deleteDevice({
     required String token,
     required String deviceId,

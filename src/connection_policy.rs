@@ -10,7 +10,7 @@ pub const LAN_OR_RELAY: bool = cfg!(any(target_os = "windows", target_os = "andr
 
 pub const PRODUCT_NAME: &str = "ZeroFrame";
 pub const PRODUCT_DISPLAY_NAME: &str = "闂嗚泛鎶氭潻婊勫付";
-pub const PRODUCT_VERSION: &str = "1.3.8";
+pub const PRODUCT_VERSION: &str = "1.3.9";
 pub const PRODUCT_PROTOCOL: &str = "remoteplay/1";
 pub const BUILTIN_RENDEZVOUS_SERVER: &str = match option_env!("ZEROFRAME_RENDEZVOUS_SERVER") {
     Some(v) => v,
@@ -1355,6 +1355,61 @@ mod tests {
         );
         assert_eq!(directory_server_addr(""), None);
     }
+
+    #[test]
+    fn parses_directory_power_poll_responses() {
+        let restart_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"command\":{\"id\":\"c1\",\"action\":\"restart\"}}";
+        assert_eq!(
+            parse_power_poll_action(restart_resp),
+            Some(RemotePowerAction::Restart)
+        );
+
+        let chunked_shutdown = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n36\r\n{\"ok\":true,\"command\":{\"id\":\"c2\",\"action\":\"shutdown\"}}\r\n0\r\n\r\n";
+        assert_eq!(
+            parse_power_poll_action(chunked_shutdown),
+            Some(RemotePowerAction::Shutdown)
+        );
+
+        let empty_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true,\"command\":null}";
+        assert_eq!(parse_power_poll_action(empty_resp), None);
+
+        let unauth_resp = "HTTP/1.1 401 Unauthorized\r\n\r\n{\"ok\":false,\"command\":{\"action\":\"shutdown\"}}";
+        assert_eq!(parse_power_poll_action(unauth_resp), None);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemotePowerAction {
+    Restart,
+    Shutdown,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_power_poll_action(http_response: &str) -> Option<RemotePowerAction> {
+    let (headers, body) = http_response.split_once("\r\n\r\n")?;
+    let status_line = headers.lines().next()?;
+    if !status_line.contains(" 200 ") {
+        return None;
+    }
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&body[start..=end]).ok()?;
+    if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let action = val
+        .get("command")
+        .and_then(|c| c.get("action"))
+        .and_then(|a| a.as_str())?;
+    match action {
+        "restart" => Some(RemotePowerAction::Restart),
+        "shutdown" => Some(RemotePowerAction::Shutdown),
+        _ => None,
+    }
 }
 
 pub fn directory_server_addr(rendezvous: &str) -> Option<String> {
@@ -1374,14 +1429,53 @@ pub fn directory_server_addr(rendezvous: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn spawn_background_directory_heartbeat() {
-    use hbb_common::{
-        config::Config,
-        tokio::{
-            self,
-            io::{AsyncReadExt, AsyncWriteExt},
-        },
+fn execute_remote_power_action(action: RemotePowerAction) {
+    let res = match action {
+        RemotePowerAction::Restart => {
+            system_shutdown::force_reboot().or_else(|_| system_shutdown::reboot())
+        }
+        RemotePowerAction::Shutdown => {
+            system_shutdown::force_shutdown().or_else(|_| system_shutdown::shutdown())
+        }
     };
+    match res {
+        Ok(()) => hbb_common::log::info!("Remote power action {:?} initiated successfully", action),
+        Err(err) => {
+            hbb_common::log::error!("Failed to execute remote power action {:?}: {err}", action)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn post_directory_json(
+    target: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> ResultType<String> {
+    use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {target}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = windows::connect_raw_tcp(target, 5_000).await?;
+    hbb_common::timeout(5_000, stream.write_all(req.as_bytes())).await??;
+    let mut resp = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    while resp.len() < 4096 {
+        match hbb_common::timeout(3_000, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => resp.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&resp).into_owned())
+}
+
+#[cfg(target_os = "windows")]
+pub fn spawn_background_directory_heartbeat() {
+    use hbb_common::{config::Config, tokio};
     use std::{
         sync::atomic::{AtomicBool, Ordering},
         time::Duration,
@@ -1401,10 +1495,13 @@ pub fn spawn_background_directory_heartbeat() {
     tokio::spawn(async move {
         const LOG_INTERVAL: Duration = Duration::from_secs(60);
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let mut ticker = tokio::time::interval(Duration::from_secs(20));
+        let mut ticker = tokio::time::interval(Duration::from_secs(5));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick_count: u64 = 0;
         loop {
             ticker.tick().await;
+            let current_tick = tick_count;
+            tick_count = tick_count.wrapping_add(1);
             let token = Config::get_option(OPTION_DIRECTORY_TOKEN).trim().to_owned();
             if token.is_empty() {
                 continue;
@@ -1418,31 +1515,44 @@ pub fn spawn_background_directory_heartbeat() {
             let Some(target) = directory_server_addr(BUILTIN_RENDEZVOUS_SERVER) else {
                 continue;
             };
-            let hostname = std::env::var("COMPUTERNAME").unwrap_or_default();
-            let body = serde_json::json!({
-                "device_id": device_id,
-                "hostname": hostname.trim(),
-                "platform": "Windows",
-            })
-            .to_string();
-            let req = format!(
-                "POST /api/rp/heartbeat HTTP/1.1\r\nHost: {target}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let res: ResultType<()> = async {
-                let mut stream = windows::connect_raw_tcp(&target, 5_000).await?;
-                hbb_common::timeout(5_000, stream.write_all(req.as_bytes())).await??;
-                let mut buf = [0u8; 128];
-                let _ = hbb_common::timeout(3_000, stream.read(&mut buf)).await;
-                Ok(())
+            if current_tick % 4 == 0 {
+                let hostname = std::env::var("COMPUTERNAME").unwrap_or_default();
+                let body = serde_json::json!({
+                    "device_id": device_id,
+                    "hostname": hostname.trim(),
+                    "platform": "Windows",
+                })
+                .to_string();
+                if let Err(err) = post_directory_json(&target, "/api/rp/heartbeat", &token, &body).await {
+                    hbb_common::throttled_log!(
+                        LOG_INTERVAL,
+                        debug,
+                        "Background directory heartbeat failed: {err}"
+                    );
+                }
             }
-            .await;
-            if let Err(err) = res {
-                hbb_common::throttled_log!(
-                    LOG_INTERVAL,
-                    debug,
-                    "Background directory heartbeat failed: {err}"
-                );
+            let poll_body = serde_json::json!({ "device_id": device_id }).to_string();
+            match post_directory_json(&target, "/api/rp/device/power/poll", &token, &poll_body).await {
+                Ok(resp) => {
+                    if let Some(action) = parse_power_poll_action(&resp) {
+                        hbb_common::log::info!(
+                            "Received remote power command from directory: {:?}",
+                            action
+                        );
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            execute_remote_power_action(action);
+                        })
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    hbb_common::throttled_log!(
+                        LOG_INTERVAL,
+                        debug,
+                        "Background directory power poll failed: {err}"
+                    );
+                }
             }
         }
     });

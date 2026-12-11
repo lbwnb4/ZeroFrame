@@ -2165,7 +2165,7 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                 const SizedBox(width: 8),
                 if (online &&
                     kind != RemoteDeviceKind.mobile &&
-                    gFFI.userModel.isLogin)
+                    gFFI.userModel.isLogin) ...[
                   IconButton(
                     tooltip: '智能盯屏看守',
                     icon: const Icon(
@@ -2180,6 +2180,48 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                       deviceName: displayName,
                     ),
                   ),
+                  PopupMenuButton<String>(
+                    tooltip: '远程重启 / 关机',
+                    icon: const Icon(
+                      Icons.power_settings_new_rounded,
+                      size: 19,
+                      color: Color(0xfff59e0b),
+                    ),
+                    padding: EdgeInsets.zero,
+                    onSelected: (action) async {
+                      if (action == 'restart') {
+                        await _powerControlPeer(peer, shutdown: false);
+                      } else if (action == 'shutdown') {
+                        await _powerControlPeer(peer, shutdown: true);
+                      }
+                    },
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                        value: 'restart',
+                        child: Row(
+                          children: [
+                            Icon(Icons.restart_alt_rounded,
+                                size: 18, color: Colors.orange),
+                            SizedBox(width: 8),
+                            Text('重启设备'),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'shutdown',
+                        child: Row(
+                          children: [
+                            Icon(Icons.power_settings_new_rounded,
+                                size: 18, color: Colors.redAccent),
+                            SizedBox(width: 8),
+                            Text('关机',
+                                style: TextStyle(color: Colors.redAccent)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
                 Container(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
@@ -2229,7 +2271,11 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                     color: dark ? Colors.white54 : Colors.black45,
                   ),
                   onSelected: (action) async {
-                    if (action == 'favorite') {
+                    if (action == 'restart') {
+                      await _powerControlPeer(peer, shutdown: false);
+                    } else if (action == 'shutdown') {
+                      await _powerControlPeer(peer, shutdown: true);
+                    } else if (action == 'favorite') {
                       final favorites = (await bind.mainGetFav()).toSet();
                       if (!favorites.remove(peer.id)) favorites.add(peer.id);
                       await bind.mainStoreFav(favs: favorites.toList());
@@ -2240,15 +2286,47 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
                       await _deletePeer(peer);
                     }
                   },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'favorite', child: Text('切换收藏')),
-                    PopupMenuItem(value: 'rename', child: Text('重命名')),
-                    PopupMenuItem(
-                      value: 'delete',
-                      child: Text('删除设备',
-                          style: TextStyle(color: Colors.redAccent)),
-                    ),
-                  ],
+                  itemBuilder: (_) {
+                    final canPowerControl = online &&
+                        kind != RemoteDeviceKind.mobile &&
+                        gFFI.userModel.isLogin;
+                    return <PopupMenuEntry<String>>[
+                      if (canPowerControl) ...[
+                        const PopupMenuItem(
+                          value: 'restart',
+                          child: Row(
+                            children: [
+                              Icon(Icons.restart_alt_rounded,
+                                  size: 18, color: Colors.orange),
+                              SizedBox(width: 8),
+                              Text('重启设备'),
+                            ],
+                          ),
+                        ),
+                        const PopupMenuItem(
+                          value: 'shutdown',
+                          child: Row(
+                            children: [
+                              Icon(Icons.power_settings_new_rounded,
+                                  size: 18, color: Colors.redAccent),
+                              SizedBox(width: 8),
+                              Text('关机',
+                                  style: TextStyle(color: Colors.redAccent)),
+                            ],
+                          ),
+                        ),
+                        const PopupMenuDivider(),
+                      ],
+                      const PopupMenuItem(
+                          value: 'favorite', child: Text('切换收藏')),
+                      const PopupMenuItem(value: 'rename', child: Text('重命名')),
+                      const PopupMenuItem(
+                        value: 'delete',
+                        child: Text('删除设备',
+                            style: TextStyle(color: Colors.redAccent)),
+                      ),
+                    ];
+                  },
                 ),
               ],
             ),
@@ -2256,6 +2334,57 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
         ),
       ),
     );
+  }
+
+  Future<void> _powerControlPeer(Peer peer, {required bool shutdown}) async {
+    final displayName = peer.alias.isNotEmpty
+        ? peer.alias
+        : (peer.hostname.isEmpty ? peer.id : peer.hostname);
+    final actionLabel = shutdown ? '关机' : '重启';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(shutdown ? '关闭远程设备' : '重启远程设备'),
+        content: Text(
+          shutdown
+              ? '确认远程关闭「$displayName (${peer.id})」？\n关机后该设备将离线，需手动开机或网络唤醒后才能再次连接。'
+              : '确认远程重启「$displayName (${peer.id})」？\n未保存的工作可能会丢失，设备重启完成后将自动重新上线。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: shutdown ? Colors.redAccent : Colors.orange,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text('确认$actionLabel'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    final token =
+        bind.mainGetLocalOption(key: kOptionRemotePlayDirectoryToken).trim();
+    final myId = (await bind.mainGetMyId()).trim();
+    final res = await RemotePlayDirectoryClient.sendPowerCommand(
+      token: token,
+      deviceId: peer.id.trim(),
+      action: shutdown ? 'shutdown' : 'restart',
+      myDeviceId: myId,
+    );
+    if (!mounted) return;
+    if (res.ok) {
+      showToast('已向「$displayName」发送$actionLabel指令，设备将在数秒内$actionLabel');
+      Future.delayed(const Duration(seconds: 6), () {
+        if (mounted) unawaited(_refreshDiscoveredAccountPeers());
+      });
+    } else {
+      showToast(res.error.isNotEmpty ? res.error : '发送$actionLabel指令失败');
+    }
   }
 
   Future<void> _rename(Peer peer) async {
