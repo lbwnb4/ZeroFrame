@@ -817,6 +817,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     let mut last_vdd_wake_check = Instant::now();
     #[cfg(windows)]
+    let mut last_gdi_dxgi_reprobe = Instant::now();
+    #[cfg(windows)]
     let mut vdd_attempted = false;
     #[cfg(windows)]
     let frame_timer = if vs.source.is_monitor() {
@@ -1039,9 +1041,26 @@ fn run(vs: VideoService) -> ResultType<()> {
                         {
                             bail!("SWITCH");
                         }
+                    } else if !last_portable_service_running
+                        && vs.source.is_monitor()
+                        && scrap::codec::enable_directx_capture()
+                        && last_gdi_dxgi_reprobe.elapsed() >= Duration::from_secs(3)
+                        && !crate::platform::windows::desktop_changed()
+                        && !is_process_consent_running().unwrap_or(false)
+                    {
+                        last_gdi_dxgi_reprobe = Instant::now();
+                        if crate::platform::parsec_vdd::probe_display_dxgi_alive(display_idx) {
+                            log::info!(
+                                "DXGI capture alive while on GDI for display {}; switching back to DXGI",
+                                display_idx
+                            );
+                            #[cfg(feature = "vram")]
+                            VRamEncoder::set_fallback_gdi(sp.name(), false);
+                            bail!("SWITCH");
+                        }
                     }
                     #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
+                    if try_gdi > 0 && !c.is_gdi() {
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
                     }
                     try_gdi = 0;
@@ -1111,12 +1130,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .unwrap_or(true)
                 {
                     if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 {
+                        if should_fallback_to_gdi_on_startup(try_gdi, start.elapsed()) {
                             c.set_gdi();
                             try_gdi = 0;
                             log::info!("No image, fall back to gdi");
+                        } else {
+                            try_gdi += 1;
                         }
-                        try_gdi += 1;
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -1950,9 +1970,18 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
     }
 }
 
+#[cfg(any(windows, test))]
+const DXGI_STARTUP_GDI_FALLBACK_GRACE: Duration = Duration::from_millis(800);
+
+#[cfg(any(windows, test))]
+fn should_fallback_to_gdi_on_startup(try_gdi: u32, elapsed: Duration) -> bool {
+    try_gdi > 3 && elapsed >= DXGI_STARTUP_GDI_FALLBACK_GRACE
+}
+
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{refresh_allowed, should_fallback_to_gdi_on_startup};
+    use std::time::Duration;
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1965,5 +1994,14 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn startup_gdi_fallback_waits_past_high_fps_burst() {
+        // At 120fps, 4 WouldBlocks happen in ~33ms and must not lock the session into GDI.
+        assert!(!should_fallback_to_gdi_on_startup(4, Duration::from_millis(33)));
+        assert!(!should_fallback_to_gdi_on_startup(10, Duration::from_millis(500)));
+        assert!(!should_fallback_to_gdi_on_startup(3, Duration::from_secs(2)));
+        assert!(should_fallback_to_gdi_on_startup(4, Duration::from_millis(800)));
     }
 }

@@ -1094,6 +1094,23 @@ fn has_active_physical_display() -> bool {
     false
 }
 
+pub fn probe_display_dxgi_alive(display_idx: usize) -> bool {
+    use scrap::TraitCapturer;
+
+    let Ok(displays) = crate::display_service::try_get_displays() else {
+        return false;
+    };
+    let Some(display) = displays.into_iter().nth(display_idx) else {
+        return false;
+    };
+    if let Ok(mut capturer) = scrap::Capturer::new(display) {
+        if !capturer.is_gdi() && capturer.probe_frame().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn probe_physical_dxgi_alive() -> bool {
     use scrap::TraitCapturer;
 
