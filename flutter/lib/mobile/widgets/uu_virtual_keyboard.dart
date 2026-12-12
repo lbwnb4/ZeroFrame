@@ -40,7 +40,6 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
   bool _capsLock = false;
   bool _composeMode = false;
   bool _savedDockTopBeforeCompose = false;
-  String _typedPreview = '';
   final TextEditingController _composeController = TextEditingController();
   final FocusNode _composeFocusNode = FocusNode();
 
@@ -48,6 +47,9 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
   final Set<_ModKind> _lockedMods = {};
   final Set<_ModKind> _sentDownMods = {};
   final Set<_ModKind> _usedInCombo = {};
+  final Set<_ModKind> _toggledOffOnDown = {};
+
+  int get _lockModes => (_capsLock ? (1 << 1) : 0) | (1 << 2);
 
   bool get _isMacPeer => widget.ffi.ffiModel.pi.platform == kPeerPlatformMacOS;
 
@@ -55,11 +57,6 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
       _heldMods.contains(kind) || _lockedMods.contains(kind);
 
   bool get _shift => _isModActive(_ModKind.shift);
-
-  bool get _hasNonShiftMod =>
-      _isModActive(_ModKind.ctrl) ||
-      _isModActive(_ModKind.alt) ||
-      _isModActive(_ModKind.win);
 
   double get _bgOpacity => switch (_opacityMode) {
         0 => 0.30,
@@ -145,37 +142,10 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
     if (text.isNotEmpty && widget.ffi.ffiModel.keyboard) {
       bind.sessionInputString(sessionId: widget.ffi.sessionId, value: text);
       _composeController.clear();
-      setState(() => _typedPreview = '');
     }
     if (withEnter && widget.ffi.ffiModel.keyboard) {
       _sendHid(0x28, true);
       _sendHid(0x28, false);
-    }
-  }
-
-  void _recordPreviewForKey(int usbHid, String label) {
-    if (_hasNonShiftMod) return;
-    String? next;
-    if (usbHid == 0x2A) {
-      // Backspace
-      if (_typedPreview.isNotEmpty) {
-        next = _typedPreview.substring(0, _typedPreview.length - 1);
-      }
-    } else if (usbHid == 0x28 || usbHid == 0x58 || usbHid == 0x29 || usbHid == 0x2B) {
-      // Enter / Esc / Tab clears preview buffer
-      if (_typedPreview.isNotEmpty) {
-        next = '';
-      }
-    } else if (usbHid == 0x2C) {
-      next = '$_typedPreview ';
-    } else if (label.length == 1) {
-      next = '$_typedPreview$label';
-    }
-    if (next != null) {
-      if (next.length > 48) {
-        next = next.substring(next.length - 48);
-      }
-      setState(() => _typedPreview = next!);
     }
   }
 
@@ -185,7 +155,7 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
       sessionId: widget.ffi.sessionId,
       character: '',
       usbHid: usbHid,
-      lockModes: 0,
+      lockModes: _lockModes,
       downOrUp: down,
     );
   }
@@ -197,20 +167,20 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
       setState(() {
         _lockedMods.remove(kind);
         _heldMods.remove(kind);
-        _usedInCombo.add(kind);
+        _toggledOffOnDown.add(kind);
       });
       if (_sentDownMods.remove(kind)) {
         _sendHid(_modHid(kind), false);
       }
       return;
     }
+    // Arm modifier locally without emitting a bare Shift/Ctrl tap to the host,
+    // which would prematurely release before the next key or toggle Windows IME.
     setState(() {
+      _toggledOffOnDown.remove(kind);
       _heldMods.add(kind);
       _usedInCombo.remove(kind);
     });
-    if (_sentDownMods.add(kind)) {
-      _sendHid(_modHid(kind), true);
-    }
   }
 
   void _onModifierLongHold(_ModKind kind) {
@@ -223,12 +193,27 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
   }
 
   void _onModifierUp(_ModKind kind) {
-    _heldMods.remove(kind);
-    _usedInCombo.remove(kind);
-    final isLocked = _lockedMods.contains(kind);
+    final wasUsedInCombo = _usedInCombo.remove(kind);
+    final wasToggledOff = _toggledOffOnDown.remove(kind);
+    final wasHeld = _heldMods.remove(kind);
+    if (wasUsedInCombo) {
+      if (!_lockedMods.contains(kind) && _sentDownMods.remove(kind)) {
+        _sendHid(_modHid(kind), false);
+      }
+    } else if (wasHeld && !wasToggledOff) {
+      // Single tap arms one-shot sticky modifier for the next key press.
+      _lockedMods.add(kind);
+    }
     if (mounted) setState(() {});
-    if (!isLocked && _sentDownMods.remove(kind)) {
-      _sendHid(_modHid(kind), false);
+  }
+
+  void _ensureActiveModifiersPressed() {
+    final active = {..._heldMods, ..._lockedMods};
+    if (active.isEmpty) return;
+    for (final mod in active) {
+      if (_sentDownMods.add(mod)) {
+        _sendHid(_modHid(mod), true);
+      }
     }
   }
 
@@ -263,15 +248,15 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
     if (_heldMods.isNotEmpty) {
       _usedInCombo.addAll(_heldMods);
     }
+    _ensureActiveModifiersPressed();
     _sendHid(usbHid, true);
-    _recordPreviewForKey(usbHid, label);
   }
 
   void _onHidKeyRepeat(int usbHid, {String label = ''}) {
     if (!widget.ffi.ffiModel.keyboard) return;
+    _ensureActiveModifiersPressed();
     _sendHid(usbHid, false);
     _sendHid(usbHid, true);
-    _recordPreviewForKey(usbHid, label);
   }
 
   void _onHidKeyUp(int usbHid) {
@@ -354,61 +339,12 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _buildTopBar(),
-                  if (_typedPreview.isNotEmpty) ...[
-                    const SizedBox(height: 3),
-                    _buildPreviewStrip(),
-                  ],
                   const SizedBox(height: 3),
                   if (_tab == _UuKeyboardTab.qwerty) _buildQwerty(keyHeight),
                   if (_tab == _UuKeyboardTab.fn) _buildFnPad(keyHeight),
                   if (_tab == _UuKeyboardTab.numpad) _buildNumpad(keyHeight),
                 ],
               ),
-      ),
-    );
-  }
-
-  Widget _buildPreviewStrip() {
-    return Container(
-      height: 24,
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      decoration: BoxDecoration(
-        color: const Color(0xAA0E1411),
-        borderRadius: BorderRadius.circular(5),
-        border: Border.all(color: _kbLime.withOpacity(0.55), width: 0.7),
-      ),
-      child: Row(
-        children: [
-          const Text(
-            '输入预览',
-            style: TextStyle(
-              color: _kbLime,
-              fontSize: 10,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          const SizedBox(width: 6),
-          Expanded(
-            child: Text(
-              '$_typedPreview▍',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-                letterSpacing: 0.3,
-              ),
-            ),
-          ),
-          GestureDetector(
-            onTap: () => setState(() => _typedPreview = ''),
-            child: const Padding(
-              padding: EdgeInsets.only(left: 6),
-              child: Icon(Icons.close_rounded, size: 14, color: Colors.white70),
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -533,7 +469,7 @@ class _UuVirtualKeyboardState extends State<UuVirtualKeyboard> {
           const SizedBox(width: 4),
           _tabChip('小键盘', _UuKeyboardTab.numpad),
           const SizedBox(width: 4),
-          _quickChip('中文/明文', _enterComposeMode, highlight: true),
+          _quickChip('手机中文输入', _enterComposeMode, highlight: true),
           if (_lockedMods.isNotEmpty)
             Container(
               margin: const EdgeInsets.only(right: 6),

@@ -622,27 +622,7 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "set_keep_alive" -> {
-                    val args = call.arguments as? Map<*, *>
-                    val enabled = args?.get("enabled") == true
-                    val inSession = args?.get("in_session") == true
-                    val hasWatchdog = args?.get("has_watchdog") == true
-                    val text = (args?.get("text") as? String).orEmpty()
-                    val token = (args?.get("token") as? String).orEmpty()
-                    val baseUrl = (args?.get("base_url") as? String).orEmpty()
-                    val sinceId = (args?.get("since_id") as? Number)?.toLong() ?: -1L
-                    if (enabled && (inSession || hasWatchdog)) {
-                        KeepAliveService.startOrUpdate(
-                            this,
-                            inSession,
-                            hasWatchdog,
-                            text,
-                            token,
-                            baseUrl,
-                            sinceId
-                        )
-                    } else {
-                        KeepAliveService.stop(this)
-                    }
+                    KeepAliveService.stop(this)
                     result.success(true)
                 }
                 "get_last_native_alert_id" -> {

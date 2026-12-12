@@ -90,18 +90,16 @@ class AndroidKeepAlive {
 
   Future<void> _apply() async {
     if (kIsWeb || !Platform.isAndroid) return;
-    final inSession = _activeSessions > 0;
-    final enabled = inSession || _hasActiveWatchdog;
-    final text = inSession ? '远控连接保护中' : '智能盯屏后台监听中';
+    // Foreground keep-alive service disabled to avoid excessive heat/battery drain.
     try {
       await _channel.invokeMethod('set_keep_alive', {
-        'enabled': enabled,
-        'in_session': inSession,
-        'has_watchdog': _hasActiveWatchdog,
-        'text': text,
-        'token': _token,
-        'base_url': _baseUrl,
-        'since_id': _sinceId,
+        'enabled': false,
+        'in_session': false,
+        'has_watchdog': false,
+        'text': '',
+        'token': '',
+        'base_url': '',
+        'since_id': -1,
       });
     } catch (_) {}
   }

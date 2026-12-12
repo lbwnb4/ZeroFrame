@@ -10,7 +10,7 @@ pub const LAN_OR_RELAY: bool = cfg!(any(target_os = "windows", target_os = "andr
 
 pub const PRODUCT_NAME: &str = "ZeroFrame";
 pub const PRODUCT_DISPLAY_NAME: &str = "闂嗚泛鎶氭潻婊勫付";
-pub const PRODUCT_VERSION: &str = "1.3.9";
+pub const PRODUCT_VERSION: &str = "1.3.10";
 pub const PRODUCT_PROTOCOL: &str = "remoteplay/1";
 pub const BUILTIN_RENDEZVOUS_SERVER: &str = match option_env!("ZEROFRAME_RENDEZVOUS_SERVER") {
     Some(v) => v,
@@ -1430,6 +1430,8 @@ pub fn directory_server_addr(rendezvous: &str) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 fn execute_remote_power_action(action: RemotePowerAction) {
+    crate::platform::parsec_vdd::release_global();
+    crate::platform::parsec_vdd::remove_all_extra_displays();
     let res = match action {
         RemotePowerAction::Restart => {
             system_shutdown::force_reboot().or_else(|_| system_shutdown::reboot())

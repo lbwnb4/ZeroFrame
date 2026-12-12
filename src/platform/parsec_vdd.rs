@@ -516,6 +516,45 @@ pub fn confirm_gdi_pixels_changing(display_idx: usize) -> bool {
     }
 }
 
+const MIN_VALID_VDD_WIDTH: u32 = 1280;
+const MIN_VALID_VDD_HEIGHT: u32 = 720;
+const DEFAULT_VDD_WIDTH: u32 = 1920;
+const DEFAULT_VDD_HEIGHT: u32 = 1080;
+
+fn is_valid_vdd_resolution(w: u32, h: u32) -> bool {
+    w >= MIN_VALID_VDD_WIDTH && h >= MIN_VALID_VDD_HEIGHT
+}
+
+fn resolve_vdd_target_mode(
+    target_width: u32,
+    target_height: u32,
+    physical_mode: Option<(u32, u32)>,
+    saved_preset: Option<(u32, u32)>,
+) -> (u32, u32) {
+    if is_valid_vdd_resolution(target_width, target_height) {
+        return (target_width, target_height);
+    }
+    if let Some((pw, ph)) = physical_mode {
+        if is_valid_vdd_resolution(pw, ph) {
+            return (pw, ph);
+        }
+    }
+    if let Some((sw, sh)) = saved_preset {
+        if is_valid_vdd_resolution(sw, sh) {
+            return (sw, sh);
+        }
+    }
+    (DEFAULT_VDD_WIDTH, DEFAULT_VDD_HEIGHT)
+}
+
+fn read_vdd_preset() -> Option<(u32, u32)> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let key = hklm.open_subkey(r"SOFTWARE\Parsec\vdd\0").ok()?;
+    let w: u32 = key.get_value("width").ok()?;
+    let h: u32 = key.get_value("height").ok()?;
+    Some((w, h))
+}
+
 impl ParsecVddSession {
     pub fn activate(
         target_width: u32,
@@ -528,15 +567,21 @@ impl ParsecVddSession {
 
         let saved_config = snapshot_display_config();
         let saved_physical = snapshot_physical_displays();
-        let physical_hz = saved_physical
+        let primary_physical = saved_physical
             .iter()
             .find(|d| d.primary)
-            .or_else(|| saved_physical.first())
+            .or_else(|| saved_physical.first());
+        let physical_hz = primary_physical
             .map(|d| d.dm.dmDisplayFrequency)
             .unwrap_or(0);
+        let physical_mode = primary_physical.map(|d| (d.dm.dmPelsWidth, d.dm.dmPelsHeight));
         let target_hz = physical_hz.max(min_hz).clamp(60, 240);
-        let width = target_width.max(640);
-        let height = target_height.max(480);
+        let (width, height) = resolve_vdd_target_mode(
+            target_width,
+            target_height,
+            physical_mode,
+            read_vdd_preset(),
+        );
 
         if let Err(err) = write_vdd_preset(width, height, target_hz) {
             log::warn!("Failed to write Parsec VDD preset registry entry: {err}");
@@ -791,6 +836,15 @@ fn vdd_ioctl(handle: HANDLE, code: DWORD, data: &[u8]) -> Option<u32> {
 }
 
 fn write_vdd_preset(width: u32, height: u32, hz: u32) -> ResultType<()> {
+    if !is_valid_vdd_resolution(width, height) {
+        log::warn!(
+            "Refusing to persist low Parsec VDD preset {}x{}@{}Hz to registry",
+            width,
+            height,
+            hz
+        );
+        return Ok(());
+    }
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let (key, _) = hklm.create_subkey(r"SOFTWARE\Parsec\vdd\0")?;
     key.set_value("width", &width)?;
@@ -1388,6 +1442,26 @@ mod tests {
         assert_eq!(
             decode_extra_display_request(pack(3840, 2160, 60)),
             (3840, 2160, 60)
+        );
+    }
+
+    #[test]
+    fn resolve_vdd_target_mode_blocks_640x480_poisoning() {
+        assert_eq!(
+            resolve_vdd_target_mode(640, 480, Some((2560, 1440)), Some((1920, 1080))),
+            (2560, 1440)
+        );
+        assert_eq!(
+            resolve_vdd_target_mode(0, 0, None, Some((2560, 1440))),
+            (2560, 1440)
+        );
+        assert_eq!(
+            resolve_vdd_target_mode(640, 480, None, Some((640, 480))),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_vdd_target_mode(1920, 1080, None, None),
+            (1920, 1080)
         );
     }
 }

@@ -1000,6 +1000,22 @@ pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
 pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
     let mut displays = Display::all()?;
 
+    if no_displays(&displays) && crate::platform::parsec_vdd::is_available() {
+        log::info!("No active displays detected; activating Parsec VDD headless display");
+        match crate::platform::parsec_vdd::activate_global(1920, 1080, 120) {
+            Ok(true) => {
+                displays = Display::all()?;
+                if !no_displays(&displays) {
+                    return Ok(displays);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("Parsec VDD headless activation failed: {e}");
+            }
+        }
+    }
+
     // Do not add virtual display if the platform is not installed or the virtual display is not supported.
     if !crate::platform::is_installed() || !virtual_display_manager::is_virtual_display_supported()
     {

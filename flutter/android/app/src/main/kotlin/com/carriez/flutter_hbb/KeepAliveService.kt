@@ -92,55 +92,11 @@ class KeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        inSession = intent?.getBooleanExtra(EXTRA_IN_SESSION, false) ?: false
-        hasWatchdog = intent?.getBooleanExtra(EXTRA_HAS_WATCHDOG, false) ?: false
-        val token = intent?.getStringExtra(EXTRA_TOKEN).orEmpty().trim()
-        val baseUrl = intent?.getStringExtra(EXTRA_BASE_URL).orEmpty().trim().trimEnd('/')
-        val sinceId = intent?.getLongExtra(EXTRA_SINCE_ID, -1L) ?: -1L
-
-        if (token.isNotEmpty()) authToken = token
-        if (baseUrl.isNotEmpty()) apiBaseUrl = baseUrl
-        if (sinceId >= 0L && sinceId > lastNativeAlertId.get()) {
-            lastNativeAlertId.set(sinceId)
-        }
-
-        if (!inSession && !hasWatchdog) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        val text = intent?.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() }
-            ?: if (inSession) "远控连接保护中" else "智能盯屏后台监听中"
-
-        val notification = buildMinimalNotification(text)
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "startForeground failed: ${e.message}", e)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-
-        if (inSession) {
-            acquireSessionLocks()
-        } else {
-            releaseSessionLocks()
-        }
-
-        if (hasWatchdog && authToken.isNotEmpty() && apiBaseUrl.isNotEmpty()) {
-            ensurePollerRunning()
-        } else {
-            stopPoller()
-        }
-        return START_STICKY
+        // Foreground keep-alive disabled to prevent overheating and background battery drain.
+        stopPoller()
+        releaseSessionLocks()
+        stopSelf()
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
