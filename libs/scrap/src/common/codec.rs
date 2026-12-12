@@ -661,6 +661,18 @@ impl Decoder {
     }
 
     #[cfg(all(target_os = "android", feature = "hwcodec"))]
+    pub fn sync_android_decode_surface(
+        &mut self,
+        surface: Option<crate::android::AndroidDecodeSurface>,
+    ) -> bool {
+        if let Some(decoder) = self.h264_ram.as_mut().or(self.h265_ram.as_mut()) {
+            decoder.sync_android_surface(surface)
+        } else {
+            false
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "hwcodec"))]
     pub fn android_surface_texture_id(&self) -> Option<i64> {
         self.h264_ram.as_ref().or(self.h265_ram.as_ref())?.android_surface_texture_id()
     }

@@ -4309,12 +4309,16 @@ pub fn start_video_thread<F, T>(
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
                             #[cfg(all(target_os = "android", feature = "hwcodec"))]
-                            if !is_view_camera && display == 0 && (handler.first_frame || format_changed) {
+                            let mut surface_reattached = false;
+                            #[cfg(all(target_os = "android", feature = "hwcodec"))]
+                            if !is_view_camera && display == 0 {
                                 if format_changed {
                                     handler.reset(Some(format));
                                 }
-                                if let Some(surface) = scrap::android::decode_surface_for(&session.get_id()) {
-                                    handler.decoder.set_android_decode_surface(surface);
+                                let live_surface = scrap::android::decode_surface_for(&session.get_id());
+                                if handler.decoder.sync_android_decode_surface(live_surface) {
+                                    surface_reattached = true;
+                                    session.refresh_video(display as i32);
                                 }
                             }
                             let result = handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
@@ -4322,7 +4326,10 @@ pub fn start_video_thread<F, T>(
                             {
                                 let surface = handler.decoder.android_surface_texture_id();
                                 if active_surface != surface {
-                                    let failed = active_surface.is_some() && surface.is_none() && !format_changed;
+                                    let failed = active_surface.is_some()
+                                        && surface.is_none()
+                                        && !format_changed
+                                        && !surface_reattached;
                                     active_surface = surface;
                                     if surface.is_some() {
                                         log::info!("Android Surface output active for display {display}");

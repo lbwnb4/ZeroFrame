@@ -60,6 +60,10 @@ impl AndroidDecodeSurface {
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.window.0.as_ptr()
     }
+
+    pub(crate) fn same_window(&self, other: &Self) -> bool {
+        self.texture_id == other.texture_id && Arc::ptr_eq(&self.window, &other.window)
+    }
 }
 
 static DECODE_SURFACE: Mutex<Option<(String, AndroidDecodeSurface)>> = Mutex::new(None);

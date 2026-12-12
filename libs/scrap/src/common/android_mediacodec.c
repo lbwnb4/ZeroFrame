@@ -24,7 +24,7 @@ typedef struct {
     int64_t last_render_us;
 } RemotePlayDecoder;
 
-enum { MIN_SURFACE_RENDER_INTERVAL_US = 2500 };
+enum { MIN_SURFACE_RENDER_INTERVAL_US = 1000 };
 
 typedef void (*FrameCallback)(void *, int, int, int,
                               const int *, uint8_t *const *);

@@ -113,13 +113,15 @@ impl AndroidMediaCodec {
             if result > 0 {
                 output.rgb.w = self.width;
                 output.rgb.h = self.height;
-                self.last_rendered_count = result as usize;
-            } else {
-                self.last_rendered_count = 0;
+                self.last_rendered_count = self
+                    .last_rendered_count
+                    .saturating_add(result as usize);
             }
             result > 0
         } else {
-            self.last_rendered_count = usize::from(output.produced);
+            self.last_rendered_count = self
+                .last_rendered_count
+                .saturating_add(usize::from(output.produced));
             output.produced
         };
         if produced {

@@ -498,6 +498,46 @@ impl HwRamDecoder {
     }
 
     #[cfg(target_os = "android")]
+    pub(crate) fn sync_android_surface(
+        &mut self,
+        surface: Option<crate::android::AndroidDecodeSurface>,
+    ) -> bool {
+        let unchanged = match (&self.android_surface, &surface) {
+            (Some(old), Some(new)) => old.same_window(new),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return false;
+        }
+        self.android_surface = surface.clone();
+        if surface.is_none() {
+            if self
+                .android_codec
+                .as_ref()
+                .is_some_and(|c| c.surface_texture_id().is_some())
+            {
+                log::info!("Android decode Surface destroyed; detaching direct output");
+                self.android_codec = None;
+                self.pending_android_codec = self.android_codec_name.clone();
+                self.android_startup_packets.clear();
+            }
+            return false;
+        }
+        if self.android_codec_name.is_some()
+            && (self.android_codec.is_some() || self.pending_android_codec.is_none())
+        {
+            log::info!("Android decode Surface ready; re-attaching hardware direct output");
+            self.android_codec = None;
+            self.pending_android_codec = self.android_codec_name.clone();
+            self.android_hw_restarts = 0;
+            self.android_startup_packets.clear();
+            return true;
+        }
+        false
+    }
+
+    #[cfg(target_os = "android")]
     pub(crate) fn take_android_rendered_frames(&mut self) -> usize {
         self.android_codec
             .as_mut()
