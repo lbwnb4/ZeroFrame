@@ -1014,6 +1014,23 @@ pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> 
                 log::warn!("Parsec VDD headless activation failed: {e}");
             }
         }
+    } else if add_amyuni_headless
+        && crate::platform::parsec_vdd::is_available()
+        && crate::platform::parsec_vdd::has_only_ghost_vdd_displays()
+    {
+        log::info!("Only ghost Parsec VDD display detected; rebuilding managed VDD session");
+        match crate::platform::parsec_vdd::recover_orphaned_display(1920, 1080, 120) {
+            Ok(true) => {
+                displays = Display::all()?;
+                if !no_displays(&displays) {
+                    return Ok(displays);
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("Ghost Parsec VDD recovery failed: {e}");
+            }
+        }
     }
 
     // Do not add virtual display if the platform is not installed or the virtual display is not supported.

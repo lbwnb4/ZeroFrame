@@ -190,6 +190,90 @@ pub fn should_activate_screen_off_vdd(
         && !dxgi_delivered_after_gdi
 }
 
+pub fn should_recover_orphaned_vdd(
+    is_vdd_display: bool,
+    global_active: bool,
+    extra_vdd_count: usize,
+) -> bool {
+    is_vdd_display && !global_active && extra_vdd_count == 0
+}
+
+fn should_treat_as_only_ghost_vdd(
+    active_display_count: usize,
+    ghost_vdd_count: usize,
+    global_active: bool,
+    extra_vdd_count: usize,
+) -> bool {
+    !global_active
+        && extra_vdd_count == 0
+        && active_display_count > 0
+        && ghost_vdd_count == active_display_count
+}
+
+fn vdd_display_has_modes(vdd_name: &[WCHAR; 32]) -> bool {
+    let mut dm: DEVMODEW = unsafe { zeroed() };
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    unsafe { EnumDisplaySettingsExW(vdd_name.as_ptr(), 0, &mut dm, 0) != FALSE }
+}
+
+pub fn has_only_ghost_vdd_displays() -> bool {
+    let global_active = is_global_active();
+    let extra_count = extra_display_count();
+    if global_active || extra_count > 0 {
+        return false;
+    }
+    let mut active_count = 0usize;
+    let mut ghost_vdd_count = 0usize;
+    let mut i: DWORD = 0;
+    loop {
+        let mut dd: DISPLAY_DEVICEW = unsafe { zeroed() };
+        dd.cb = size_of::<DISPLAY_DEVICEW>() as DWORD;
+        if unsafe { EnumDisplayDevicesW(null_mut(), i, &mut dd, 0) } == FALSE {
+            break;
+        }
+        i += 1;
+        if dd.StateFlags & DISPLAY_DEVICE_ACTIVE == 0
+            || dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0
+        {
+            continue;
+        }
+        active_count += 1;
+        if wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME)
+            && !vdd_display_has_modes(&dd.DeviceName)
+        {
+            ghost_vdd_count += 1;
+        }
+    }
+    should_treat_as_only_ghost_vdd(active_count, ghost_vdd_count, global_active, extra_count)
+}
+
+fn flush_orphaned_vdd_indices(handle: HANDLE) {
+    for idx in 0u16..=MAX_EXTRA_VIRTUAL_DISPLAYS as u16 {
+        let idx_be = idx.to_be_bytes();
+        let _ = vdd_ioctl(handle, VDD_IOCTL_REMOVE, &idx_be);
+    }
+    let _ = vdd_ioctl(handle, VDD_IOCTL_UPDATE, &[]);
+}
+
+pub fn recover_orphaned_display(
+    target_width: u32,
+    target_height: u32,
+    min_hz: u32,
+) -> ResultType<bool> {
+    if is_global_active() || extra_display_count() > 0 {
+        return Ok(false);
+    }
+    if let Some(handle) = open_device_handle() {
+        flush_orphaned_vdd_indices(handle);
+        unsafe {
+            CloseHandle(handle);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    *LAST_VDD_FAILURE.lock().unwrap() = None;
+    activate_global(target_width, target_height, min_hz)
+}
+
 pub fn is_display_parsec_vdd(display_idx: usize) -> bool {
     let Ok(displays) = crate::display_service::try_get_displays() else {
         return false;
@@ -606,6 +690,7 @@ impl ParsecVddSession {
             }
             let idx_be = (index as u16).to_be_bytes();
             let _ = vdd_ioctl(h, VDD_IOCTL_REMOVE, &idx_be);
+            let _ = vdd_ioctl(h, VDD_IOCTL_UPDATE, &[]);
             unsafe {
                 CloseHandle(h);
             }
@@ -985,6 +1070,7 @@ fn wait_for_vdd_display(timeout: Duration) -> Option<[WCHAR; 32]> {
             }
             if dd.StateFlags & DISPLAY_DEVICE_ACTIVE != 0
                 && wide_to_string(&dd.DeviceString).starts_with(VDD_ADAPTER_NAME)
+                && vdd_display_has_modes(&dd.DeviceName)
             {
                 return Some(dd.DeviceName);
             }
@@ -1480,5 +1566,18 @@ mod tests {
             resolve_vdd_target_mode(1920, 1080, None, None),
             (1920, 1080)
         );
+    }
+
+    #[test]
+    fn orphaned_vdd_detection_distinguishes_managed_and_stale_displays() {
+        assert!(should_recover_orphaned_vdd(true, false, 0));
+        assert!(!should_recover_orphaned_vdd(true, true, 0));
+        assert!(!should_recover_orphaned_vdd(true, false, 1));
+        assert!(!should_recover_orphaned_vdd(false, false, 0));
+        assert!(should_treat_as_only_ghost_vdd(1, 1, false, 0));
+        assert!(!should_treat_as_only_ghost_vdd(1, 1, true, 0));
+        assert!(!should_treat_as_only_ghost_vdd(1, 1, false, 1));
+        assert!(!should_treat_as_only_ghost_vdd(2, 1, false, 0));
+        assert!(!should_treat_as_only_ghost_vdd(0, 0, false, 0));
     }
 }

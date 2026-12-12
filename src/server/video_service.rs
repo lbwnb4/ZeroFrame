@@ -1014,6 +1014,36 @@ fn run(vs: VideoService) -> ResultType<()> {
                     } else if !last_portable_service_running
                         && vs.source.is_monitor()
                         && !vdd_attempted
+                        && captured_frames >= 10
+                        && scrap::codec::enable_directx_capture()
+                        && !crate::platform::parsec_vdd::is_global_active()
+                        && crate::platform::parsec_vdd::is_available()
+                        && crate::platform::parsec_vdd::should_recover_orphaned_vdd(
+                            crate::platform::parsec_vdd::is_display_parsec_vdd(display_idx),
+                            false,
+                            crate::platform::parsec_vdd::extra_display_count(),
+                        )
+                    {
+                        vdd_attempted = true;
+                        log::warn!(
+                            "Detected orphaned Parsec VDD display {} stuck on GDI; rebuilding managed VDD session",
+                            display_idx
+                        );
+                        if matches!(
+                            crate::platform::parsec_vdd::recover_orphaned_display(
+                                capture_width as u32,
+                                capture_height as u32,
+                                120,
+                            ),
+                            Ok(true)
+                        ) {
+                            #[cfg(feature = "vram")]
+                            VRamEncoder::set_fallback_gdi(sp.name(), false);
+                            bail!("SWITCH");
+                        }
+                    } else if !last_portable_service_running
+                        && vs.source.is_monitor()
+                        && !vdd_attempted
                         && captured_frames >= 30
                         && scrap::codec::enable_directx_capture()
                         && !crate::platform::parsec_vdd::is_global_active()
