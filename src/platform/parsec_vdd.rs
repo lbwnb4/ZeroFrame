@@ -24,9 +24,10 @@ use winapi::{
         ioapiset::{DeviceIoControl, GetOverlappedResult},
         minwinbase::OVERLAPPED,
         setupapi::{
-            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-            SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-            SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+            SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+            SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE,
+            DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+            SP_DEVINFO_DATA,
         },
         synchapi::{CreateEventW, WaitForSingleObject},
         winbase::{
@@ -70,7 +71,15 @@ const VDD_IOCTL_UPDATE: DWORD = 0x0022_a00c;
 const VDD_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 const VDD_ENUM_TIMEOUT: Duration = Duration::from_secs(3);
 const VDD_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+const VDD_ORPHAN_RECOVERY_COOLDOWN: Duration = Duration::from_secs(20);
+const VDD_IOCTL_TIMEOUT_MS: DWORD = 1500;
 pub const MAX_EXTRA_VIRTUAL_DISPLAYS: usize = 4;
+
+#[link(name = "cfgmgr32")]
+extern "system" {
+    fn CM_Disable_DevNode(dnDevInst: DWORD, ulFlags: DWORD) -> DWORD;
+    fn CM_Enable_DevNode(dnDevInst: DWORD, ulFlags: DWORD) -> DWORD;
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -124,6 +133,7 @@ pub struct ParsecVddSession {
 lazy_static::lazy_static! {
     static ref GLOBAL_VDD_SESSION: Mutex<Option<ParsecVddSession>> = Mutex::new(None);
     static ref LAST_VDD_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+    static ref LAST_ORPHAN_RECOVERY: Mutex<Option<Instant>> = Mutex::new(None);
     static ref LAST_LOCAL_USER_ACTIVITY: Mutex<Option<Instant>> = Mutex::new(None);
     static ref EXTRA_VDD_TX: Mutex<Option<mpsc::Sender<ExtraVddCmd>>> = Mutex::new(None);
 }
@@ -247,12 +257,37 @@ pub fn has_only_ghost_vdd_displays() -> bool {
     should_treat_as_only_ghost_vdd(active_count, ghost_vdd_count, global_active, extra_count)
 }
 
-fn flush_orphaned_vdd_indices(handle: HANDLE) {
-    for idx in 0u16..=MAX_EXTRA_VIRTUAL_DISPLAYS as u16 {
-        let idx_be = idx.to_be_bytes();
-        let _ = vdd_ioctl(handle, VDD_IOCTL_REMOVE, &idx_be);
+fn reset_parsec_vdd_adapter() -> bool {
+    unsafe {
+        let mut guid = VDD_ADAPTER_GUID;
+        let dev_info = SetupDiGetClassDevsW(
+            &mut guid,
+            null_mut(),
+            null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        );
+        if dev_info == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut dev_data: SP_DEVINFO_DATA = zeroed();
+        dev_data.cbSize = size_of::<SP_DEVINFO_DATA>() as DWORD;
+        let ok = if SetupDiEnumDeviceInfo(dev_info, 0, &mut dev_data) != FALSE {
+            let dis_rc = CM_Disable_DevNode(dev_data.DevInst, 0);
+            thread::sleep(Duration::from_millis(300));
+            let ena_rc = CM_Enable_DevNode(dev_data.DevInst, 0);
+            log::info!(
+                "Reset Parsec VDD PnP adapter: disable_rc={dis_rc}, enable_rc={ena_rc}"
+            );
+            ena_rc == 0
+        } else {
+            false
+        };
+        SetupDiDestroyDeviceInfoList(dev_info);
+        if ok {
+            thread::sleep(Duration::from_millis(500));
+        }
+        ok
     }
-    let _ = vdd_ioctl(handle, VDD_IOCTL_UPDATE, &[]);
 }
 
 pub fn recover_orphaned_display(
@@ -263,15 +298,30 @@ pub fn recover_orphaned_display(
     if is_global_active() || extra_display_count() > 0 {
         return Ok(false);
     }
-    if let Some(handle) = open_device_handle() {
-        flush_orphaned_vdd_indices(handle);
-        unsafe {
-            CloseHandle(handle);
+    {
+        let mut last = LAST_ORPHAN_RECOVERY.lock().unwrap();
+        if last
+            .as_ref()
+            .is_some_and(|ts| ts.elapsed() < VDD_ORPHAN_RECOVERY_COOLDOWN)
+        {
+            return Ok(false);
         }
-        thread::sleep(Duration::from_millis(250));
+        *last = Some(Instant::now());
     }
     *LAST_VDD_FAILURE.lock().unwrap() = None;
-    activate_global(target_width, target_height, min_hz)
+    match activate_global(target_width, target_height, min_hz) {
+        Ok(activated) => Ok(activated),
+        Err(first_err) => {
+            log::warn!(
+                "Direct Parsec VDD recovery failed ({first_err}); resetting Parsec VDD adapter and retrying once"
+            );
+            if !reset_parsec_vdd_adapter() {
+                return Err(first_err);
+            }
+            *LAST_VDD_FAILURE.lock().unwrap() = None;
+            activate_global(target_width, target_height, min_hz)
+        }
+    }
 }
 
 pub fn is_display_parsec_vdd(display_idx: usize) -> bool {
@@ -908,9 +958,13 @@ fn vdd_ioctl(handle: HANDLE, code: DWORD, data: &[u8]) -> Option<u32> {
         if rc != FALSE {
             true
         } else if GetLastError() == ERROR_IO_PENDING {
-            WaitForSingleObject(event, 5000) == WAIT_OBJECT_0
+            WaitForSingleObject(event, VDD_IOCTL_TIMEOUT_MS) == WAIT_OBJECT_0
                 && GetOverlappedResult(handle, &mut overlapped, &mut transferred, FALSE) != FALSE
         } else {
+            let err = GetLastError();
+            if code != VDD_IOCTL_UPDATE {
+                log::warn!("Parsec vdd_ioctl(0x{code:08x}) failed: win32_err={err}");
+            }
             false
         }
     };
@@ -1118,6 +1172,14 @@ fn find_best_vdd_mode(vdd_name: &[WCHAR; 32], width: u32, height: u32, target_hz
     })
 }
 
+fn should_keep_headless_vdd_on_cds_failure(
+    physical_empty: bool,
+    cur_width: u32,
+    cur_height: u32,
+) -> bool {
+    physical_empty && is_valid_vdd_resolution(cur_width, cur_height)
+}
+
 fn switch_to_vdd_only(
     vdd_name: &[WCHAR; 32],
     width: u32,
@@ -1125,6 +1187,9 @@ fn switch_to_vdd_only(
     target_hz: u32,
     physical: &[SavedDisplay],
 ) -> ResultType<u32> {
+    // On the Windows lock screen (Winlogon), ChangeDisplaySettingsExW fails with
+    // DISP_CHANGE_FAILED (-1) unless the calling thread is attached to the active desktop.
+    let _ = crate::platform::windows::try_change_desktop();
     let mut vdd_dm = find_best_vdd_mode(vdd_name, width, height, target_hz);
     let applied_hz = vdd_dm.dmDisplayFrequency;
     unsafe {
@@ -1141,6 +1206,26 @@ fn switch_to_vdd_only(
             null_mut(),
         );
         if rc != DISP_CHANGE_SUCCESSFUL {
+            let mut cur_dm: DEVMODEW = zeroed();
+            cur_dm.dmSize = size_of::<DEVMODEW>() as u16;
+            let has_cur =
+                EnumDisplaySettingsExW(vdd_name.as_ptr(), ENUM_CURRENT_SETTINGS, &mut cur_dm, 0)
+                    != FALSE;
+            if has_cur
+                && should_keep_headless_vdd_on_cds_failure(
+                    physical.is_empty(),
+                    cur_dm.dmPelsWidth,
+                    cur_dm.dmPelsHeight,
+                )
+            {
+                log::warn!(
+                    "ChangeDisplaySettingsExW returned rc={rc} in headless/lock-screen mode; keeping active Parsec VDD at {}x{}@{}Hz",
+                    cur_dm.dmPelsWidth,
+                    cur_dm.dmPelsHeight,
+                    cur_dm.dmDisplayFrequency
+                );
+                return Ok(cur_dm.dmDisplayFrequency);
+            }
             bail!("Failed to stage Parsec VDD primary display: rc={rc}");
         }
         for disp in physical {
@@ -1579,5 +1664,8 @@ mod tests {
         assert!(!should_treat_as_only_ghost_vdd(1, 1, false, 1));
         assert!(!should_treat_as_only_ghost_vdd(2, 1, false, 0));
         assert!(!should_treat_as_only_ghost_vdd(0, 0, false, 0));
+        assert!(should_keep_headless_vdd_on_cds_failure(true, 1920, 1080));
+        assert!(!should_keep_headless_vdd_on_cds_failure(false, 1920, 1080));
+        assert!(!should_keep_headless_vdd_on_cds_failure(true, 640, 480));
     }
 }

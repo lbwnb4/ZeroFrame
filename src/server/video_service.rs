@@ -1029,17 +1029,23 @@ fn run(vs: VideoService) -> ResultType<()> {
                             "Detected orphaned Parsec VDD display {} stuck on GDI; rebuilding managed VDD session",
                             display_idx
                         );
-                        if matches!(
-                            crate::platform::parsec_vdd::recover_orphaned_display(
-                                capture_width as u32,
-                                capture_height as u32,
-                                120,
-                            ),
-                            Ok(true)
+                        match crate::platform::parsec_vdd::recover_orphaned_display(
+                            capture_width as u32,
+                            capture_height as u32,
+                            120,
                         ) {
-                            #[cfg(feature = "vram")]
-                            VRamEncoder::set_fallback_gdi(sp.name(), false);
-                            bail!("SWITCH");
+                            Ok(true) => {
+                                #[cfg(feature = "vram")]
+                                VRamEncoder::set_fallback_gdi(sp.name(), false);
+                                bail!("SWITCH");
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                log::warn!(
+                                    "Orphaned Parsec VDD recovery failed for display {}: {err}",
+                                    display_idx
+                                );
+                            }
                         }
                     } else if !last_portable_service_running
                         && vs.source.is_monitor()
