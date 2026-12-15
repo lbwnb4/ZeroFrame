@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
@@ -1841,16 +1840,7 @@ Future<void> showFrameRateDialog(FFI ffi, String id) async {
   final sessionId = ffi.sessionId;
   final stored =
       await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
-  var maxFps = 240;
-  if (await bind.mainIsUsingPublicServer()) {
-    try {
-      if (ConnectionTypeState.find(id).direct.value != ConnectionType.strDirect) {
-        maxFps = 30;
-      }
-    } catch (_) {
-      maxFps = 30;
-    }
-  }
+  const maxFps = 240;
   final options = <int>[0, for (var fps = 30; fps <= maxFps; fps += 30) fps];
   final saved = int.tryParse(stored ?? '') ?? 0;
   final selected = (options.contains(saved) ? saved : 0).obs;
@@ -1881,17 +1871,10 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
   bool qualitySet = false;
   bool fpsSet = false;
 
-  bool? direct;
-  try {
-    direct =
-        ConnectionTypeState.find(id).direct.value == ConnectionType.strDirect;
-  } catch (_) {}
-  bool hideFps = ((isWindows || isAndroid) && ffi.ffiModel.pi.features.independentFps) ||
-      (await bind.mainIsUsingPublicServer() && direct != true) ||
-      versionCmp(ffi.ffiModel.pi.version, '1.2.0') < 0;
-  bool hideMoreQuality =
-      (await bind.mainIsUsingPublicServer() && direct != true) ||
-          versionCmp(ffi.ffiModel.pi.version, '1.2.2') < 0;
+  bool hideFps =
+      ((isWindows || isAndroid) && ffi.ffiModel.pi.features.independentFps) ||
+          versionCmp(ffi.ffiModel.pi.version, '1.2.0') < 0;
+  bool hideMoreQuality = versionCmp(ffi.ffiModel.pi.version, '1.2.2') < 0;
 
   setCustomValues({double? quality, double? fps}) async {
     debugPrint("setCustomValues quality:$quality, fps:$fps");

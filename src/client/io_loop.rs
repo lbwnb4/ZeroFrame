@@ -1756,10 +1756,15 @@ impl<T: InvokeUiSession> Remote<T> {
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
         let manual_fps = crate::connection_policy::LAN_OR_RELAY && custom_fps.is_some();
-        let mut custom_fps = custom_fps.unwrap_or(30);
+        let default_fps = if crate::connection_policy::LAN_OR_RELAY {
+            crate::client::default_auto_fps() as usize
+        } else {
+            30
+        };
+        let mut custom_fps = custom_fps.unwrap_or(default_fps);
         let max_fps = if crate::connection_policy::LAN_OR_RELAY { 240 } else { 120 };
         if !(5..=max_fps).contains(&custom_fps) {
-            custom_fps = 30;
+            custom_fps = default_fps;
         }
         let inactive_threshold = 15;
         let max_queue_len = self

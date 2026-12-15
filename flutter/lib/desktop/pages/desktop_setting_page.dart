@@ -1946,48 +1946,37 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                     '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
                     kOptionAllowWebSocket),
               if (!isWeb)
-                futureBuilder(
-                  future: bind.mainIsUsingPublicServer(),
-                  hasData: (isUsingPublicServer) {
-                    if (isUsingPublicServer) {
-                      return Offstage();
-                    } else {
-                      return Column(
-                        children: [
-                          if (!hideServer || !hideProxy || !hideWebSocket)
-                            divider,
-                          switchWidget(
-                              Icons.no_encryption_outlined,
-                              'Allow insecure TLS fallback',
-                              'allow-insecure-tls-fallback-tip',
-                              kOptionAllowInsecureTLSFallback),
-                          if (!outgoingOnly) divider,
-                          if (!outgoingOnly)
-                            listTile(
-                              icon: Icons.lan_outlined,
-                              title: 'Disable UDP',
-                              showTooltip: true,
-                              tooltipMessage:
-                                  '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
-                              trailing: Switch(
-                                value: bind.mainGetOptionSync(
-                                        key: kOptionDisableUdp) ==
-                                    'Y',
-                                onChanged:
-                                    locked || isOptionFixed(kOptionDisableUdp)
-                                        ? null
-                                        : (value) async {
-                                            await bind.mainSetOption(
-                                                key: kOptionDisableUdp,
-                                                value: value ? 'Y' : 'N');
-                                            setState(() {});
-                                          },
-                              ),
-                            ),
-                        ],
-                      );
-                    }
-                  },
+                Column(
+                  children: [
+                    if (!hideServer || !hideProxy || !hideWebSocket) divider,
+                    switchWidget(
+                        Icons.no_encryption_outlined,
+                        'Allow insecure TLS fallback',
+                        'allow-insecure-tls-fallback-tip',
+                        kOptionAllowInsecureTLSFallback),
+                    if (!outgoingOnly) divider,
+                    if (!outgoingOnly)
+                      listTile(
+                        icon: Icons.lan_outlined,
+                        title: 'Disable UDP',
+                        showTooltip: true,
+                        tooltipMessage:
+                            '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
+                        trailing: Switch(
+                          value: bind.mainGetOptionSync(
+                                  key: kOptionDisableUdp) ==
+                              'Y',
+                          onChanged: locked || isOptionFixed(kOptionDisableUdp)
+                              ? null
+                              : (value) async {
+                                  await bind.mainSetOption(
+                                      key: kOptionDisableUdp,
+                                      value: value ? 'Y' : 'N');
+                                  setState(() {});
+                                },
+                        ),
+                      ),
+                  ],
                 ),
             ],
           ),

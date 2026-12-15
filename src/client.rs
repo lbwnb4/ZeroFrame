@@ -48,7 +48,7 @@ use hbb_common::{
     bail,
     config::{
         self, use_ws, Config, LocalConfig, PeerConfig, PeerInfoSerde, Resolution,
-        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
+        CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT,
     },
     futures::future::{select_ok, BoxFuture, FutureExt},
     get_version_number, log,
@@ -176,8 +176,6 @@ lazy_static::lazy_static! {
 lazy_static::lazy_static! {
     static ref CLIPBOARD_STATE: Arc<Mutex<ClipboardState>> = Arc::new(Mutex::new(ClipboardState::new()));
 }
-
-const PUBLIC_SERVER: &str = "public";
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_key_state(key: enigo::Key) -> bool {
@@ -384,6 +382,78 @@ fn normalize_manual_fps(fps: i32) -> i32 {
     }
 }
 
+#[cfg(target_os = "android")]
+static ANDROID_DISPLAY_REFRESH_HZ: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_setDisplayRefreshRate(
+    _env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    hz: jni::sys::jint,
+) {
+    if hz > 0 {
+        ANDROID_DISPLAY_REFRESH_HZ.store(hz as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn resolve_default_display_fps(detected_hz: u32) -> i32 {
+    if detected_hz <= 1 {
+        return 60;
+    }
+    detected_hz.clamp(30, 240) as i32
+}
+
+#[cfg(windows)]
+fn detect_display_refresh_rate() -> u32 {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use winapi::shared::minwindef::FALSE;
+    use winapi::um::wingdi::DEVMODEW;
+    use winapi::um::winuser::{
+        EnumDisplaySettingsW, GetForegroundWindow, GetMonitorInfoW, MonitorFromWindow,
+        ENUM_CURRENT_SETTINGS, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    };
+
+    unsafe {
+        let mut dm: DEVMODEW = zeroed();
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        let hmon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFOEXW = zeroed();
+            mi.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut _) != FALSE
+                && EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm)
+                    != FALSE
+                && dm.dmDisplayFrequency > 1
+            {
+                return dm.dmDisplayFrequency;
+            }
+        }
+        if EnumDisplaySettingsW(null_mut(), ENUM_CURRENT_SETTINGS, &mut dm) != FALSE
+            && dm.dmDisplayFrequency > 1
+        {
+            return dm.dmDisplayFrequency;
+        }
+    }
+    0
+}
+
+#[cfg(target_os = "android")]
+fn detect_display_refresh_rate() -> u32 {
+    ANDROID_DISPLAY_REFRESH_HZ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn detect_display_refresh_rate() -> u32 {
+    60
+}
+
+pub(crate) fn default_auto_fps() -> i32 {
+    resolve_default_display_fps(detect_display_refresh_rate())
+}
+
 /// TCP punch is a user option like the other direct transports, but it is also the backstop:
 /// with every direct transport switched off there would be nothing left to punch with, so it
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
@@ -510,18 +580,7 @@ impl Client {
         let (rendezvous_server, servers, contained) = if other_server.is_empty() {
             crate::get_rendezvous_server(1_000).await
         } else {
-            if other_server == PUBLIC_SERVER {
-                (
-                    check_port(RENDEZVOUS_SERVERS[0], RENDEZVOUS_PORT),
-                    RENDEZVOUS_SERVERS[1..]
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect(),
-                    true,
-                )
-            } else {
-                (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
-            }
+            (check_port(other_server, RENDEZVOUS_PORT), Vec::new(), true)
         };
 
         if LAN_OR_RELAY && rendezvous_server.is_empty() {
@@ -3119,20 +3178,15 @@ impl LoginConfigHandler {
             let mut server_key = v.next().unwrap_or_default().split('?');
             let server = server_key.next().unwrap_or_default();
             let args = server_key.next().unwrap_or_default();
-            let key = if server == PUBLIC_SERVER {
-                config::RS_PUB_KEY.to_owned()
-            } else {
-                let mut args_map: HashMap<String, &str> = HashMap::new();
-                for arg in args.split('&') {
-                    if let Some(kv) = arg.find('=') {
-                        let k = arg[0..kv].to_lowercase();
-                        let v = &arg[kv + 1..];
-                        args_map.insert(k, v);
-                    }
+            let mut args_map: HashMap<String, &str> = HashMap::new();
+            for arg in args.split('&') {
+                if let Some(kv) = arg.find('=') {
+                    let k = arg[0..kv].to_lowercase();
+                    let v = &arg[kv + 1..];
+                    args_map.insert(k, v);
                 }
-                let key = args_map.remove("key").unwrap_or_default();
-                key.to_owned()
-            };
+            }
+            let key = args_map.remove("key").unwrap_or_default().to_owned();
 
             // here we can check <id>/r@server
             let real_id = crate::ui_interface::handle_relay_id(raw_id).to_string();
@@ -3582,23 +3636,15 @@ impl LoginConfigHandler {
             msg.image_quality = q.into();
         } else if q == "custom" {
             let config = self.load_config();
-            let allow_more = !crate::using_public_server() || self.direct == Some(true);
             let quality = if config.custom_image_quality.is_empty() {
                 50
             } else {
-                let mut quality = config.custom_image_quality[0];
-                if !allow_more && quality > 100 {
-                    quality = 50;
-                }
-                quality
+                config.custom_image_quality[0]
             };
             msg.custom_image_quality = quality << 8;
             #[cfg(feature = "flutter")]
             if let Some(custom_fps) = self.options.get("custom-fps").filter(|_| !LAN_OR_RELAY) {
-                let mut custom_fps = normalize_manual_fps(custom_fps.parse().unwrap_or(30));
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
-                }
+                let custom_fps = normalize_manual_fps(custom_fps.parse().unwrap_or(30));
                 msg.custom_fps = custom_fps;
                 *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
@@ -3606,10 +3652,12 @@ impl LoginConfigHandler {
         #[cfg(feature = "flutter")]
         if LAN_OR_RELAY {
             if let Some(fps) = self.options.get("custom-fps").and_then(|fps| fps.parse().ok()) {
-                let cap = if crate::using_public_server() && self.direct != Some(true) { 30 } else { 240 };
-                let fps = normalize_manual_fps(fps).min(cap);
+                let fps = normalize_manual_fps(fps).min(240);
                 msg.custom_fps = fps;
                 *self.custom_fps.lock().unwrap() = Some(fps as _);
+            } else {
+                msg.custom_fps = default_auto_fps();
+                *self.custom_fps.lock().unwrap() = None;
             }
         }
         let view_only = self.get_toggle_option("view-only");
@@ -3805,7 +3853,7 @@ impl LoginConfigHandler {
     pub fn set_custom_fps(&mut self, fps: i32, save_config: bool) -> Message {
         let auto = LAN_OR_RELAY && save_config && fps == 0;
         let fps = if auto {
-            -1
+            default_auto_fps()
         } else if save_config {
             normalize_manual_fps(fps)
         } else {
@@ -3920,12 +3968,10 @@ impl LoginConfigHandler {
                 log::debug!("remove password of {}", self.id);
             }
         }
-        if let Some((_, b, c)) = self.other_server.as_ref() {
-            if b != PUBLIC_SERVER {
-                config
-                    .options
-                    .insert("other-server-key".to_owned(), c.clone());
-            }
+        if let Some((_, _, c)) = self.other_server.as_ref() {
+            config
+                .options
+                .insert("other-server-key".to_owned(), c.clone());
         }
         // peer_relay only — see `initialize`: neither the proxy nor the WebSocket transport is a
         // fact about this peer, and writing one here makes it permanent.
@@ -6144,6 +6190,19 @@ mod webrtc_race_tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "Remote desktop is offline");
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn default_display_fps_matches_controller_refresh_rate() {
+        use super::resolve_default_display_fps;
+        assert_eq!(resolve_default_display_fps(60), 60);
+        assert_eq!(resolve_default_display_fps(120), 120);
+        assert_eq!(resolve_default_display_fps(144), 144);
+        assert_eq!(resolve_default_display_fps(165), 165);
+        assert_eq!(resolve_default_display_fps(240), 240);
+        assert_eq!(resolve_default_display_fps(360), 240);
+        assert_eq!(resolve_default_display_fps(0), 60);
+        assert_eq!(resolve_default_display_fps(1), 60);
     }
 }
 

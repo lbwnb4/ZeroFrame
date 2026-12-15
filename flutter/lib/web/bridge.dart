@@ -924,12 +924,6 @@ class RustdeskImpl {
     throw UnimplementedError("mainCheckConnectStatus");
   }
 
-  Future<bool> mainIsUsingPublicServer({dynamic hint}) {
-    return Future(() =>
-        js.context.callMethod('getByName', ["is_using_public_server"]) ==
-        'true');
-  }
-
   Future<void> mainDiscover({dynamic hint}) {
     throw UnimplementedError("mainDiscover");
   }

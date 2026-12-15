@@ -278,6 +278,7 @@ class MainActivity : FlutterActivity() {
             _rdClipboardManager = RdClipboardManager(getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
             FFI.setClipboardManager(_rdClipboardManager!!)
         }
+        runCatching { FFI.setDisplayRefreshRate(Math.round(maxDisplayRefreshRate())) }
     }
 
     override fun onDestroy() {
@@ -360,6 +361,7 @@ class MainActivity : FlutterActivity() {
                     lp.preferredDisplayModeId = best.modeId
                 }
                 window.attributes = lp
+                FFI.setDisplayRefreshRate(Math.round(best?.refreshRate ?: cur.refreshRate))
             } else if (lp.preferredDisplayModeId != 0) {
                 lp.preferredDisplayModeId = 0
                 window.attributes = lp
