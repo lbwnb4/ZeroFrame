@@ -2231,6 +2231,9 @@ class InputModel {
     return evt;
   }
 
+  String? _lastSentMouseMoveX;
+  String? _lastSentMouseMoveY;
+
   Map<String, dynamic>? handleMouse(
     Map<String, dynamic> evt,
     Offset offset, {
@@ -2241,6 +2244,27 @@ class InputModel {
     final evtToPeer = processEventToPeer(evt, offset,
         onExit: onExit, moveCanvas: moveCanvas, edgeScroll: edgeScroll);
     if (evtToPeer != null) {
+      final isPureMove = evtToPeer['type'] == kMouseEventTypeDefault &&
+          (evtToPeer['buttons'] == null || evtToPeer['buttons'] == '') &&
+          !ctrl &&
+          !shift &&
+          !alt &&
+          !command;
+      if (isPureMove) {
+        final sx = evtToPeer['x']?.toString();
+        final sy = evtToPeer['y']?.toString();
+        if (sx != null &&
+            sy != null &&
+            sx == _lastSentMouseMoveX &&
+            sy == _lastSentMouseMoveY) {
+          return evtToPeer;
+        }
+        _lastSentMouseMoveX = sx;
+        _lastSentMouseMoveY = sy;
+      } else {
+        _lastSentMouseMoveX = null;
+        _lastSentMouseMoveY = null;
+      }
       RelayQueueManager.touchActivity(parent.target?.id ?? '');
       bind.sessionSendMouse(
           sessionId: sessionId, msg: json.encode(modify(evtToPeer)));

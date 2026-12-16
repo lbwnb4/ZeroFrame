@@ -90,6 +90,7 @@ type ConnMap = HashMap<i32, ConnInner>;
 pub struct ConnectionMeta {
     pub control_permissions: Option<ControlPermissions>,
     pub controlled_context: Option<ControlledContext>,
+    pub fast_input: Option<crate::kcp_stream::KcpFastInputHandle>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -234,7 +235,7 @@ pub async fn create_tcp_connection(
     // Before the handshake, so its read is bounded too; lifted again at authorization.
     stream.set_max_packet_length(MAX_UNAUTHORIZED_MESSAGE);
     tokio::select! {
-        handshake = identity_handshake(&mut stream, secure) => handshake?,
+        handshake = identity_handshake(&mut stream, secure, meta.fast_input.as_ref()) => handshake?,
         _ = unauthorized.evicted() => {
             bail!("evicted to make room for a newer unauthenticated connection");
         }
@@ -266,7 +267,11 @@ pub async fn create_tcp_connection(
 
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
 /// Separate so it can be raced against the connection's eviction.
-async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()> {
+async fn identity_handshake(
+    stream: &mut Stream,
+    secure: bool,
+    fast_input: Option<&crate::kcp_stream::KcpFastInputHandle>,
+) -> ResultType<()> {
     let (sk, pk) = Config::get_key_pair();
     if secure && pk.len() == sign::PUBLICKEYBYTES && sk.len() == sign::SECRETKEYBYTES {
         let mut sk_ = [0u8; sign::SECRETKEYBYTES];
@@ -326,6 +331,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     advertised
                                 );
                             }
+                            let raw_key = key.0;
                             stream.set_negotiated_key(
                                 key,
                                 false,
@@ -336,6 +342,9 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                                     picked: pk.kx_version,
                                 },
                             )?;
+                            if let Some(fi) = fast_input {
+                                fi.set_key(&raw_key);
+                            }
                         } else if pk.asymmetric_value.is_empty() {
                             Config::set_key_confirmed(false);
                             log::info!("Force to update pk");

@@ -49,6 +49,7 @@ fn connection_meta(
     ConnectionMeta {
         control_permissions,
         controlled_context,
+        fast_input: None,
     }
 }
 
@@ -832,7 +833,9 @@ impl RendezvousMediator {
                     }).await;
                     drop(slot);
                     // The endpoint owns the UDP IO task and must outlive the session.
-                    if let Ok(Ok((_endpoint, stream))) = candidate {
+                    if let Ok(Ok((endpoint, stream))) = candidate {
+                        let mut meta = meta;
+                        meta.fast_input = Some(endpoint.fast_input_handle());
                         allow_err!(crate::server::create_tcp_connection(server, stream, peer_addr, true, meta).await);
                     }
                 });
@@ -989,7 +992,9 @@ impl RendezvousMediator {
                             )
                             .await;
                             drop(udp_slot);
-                            if let Ok((_kcp, stream, peer)) = accepted {
+                            if let Ok((kcp, stream, peer)) = accepted {
+                                let mut meta = meta;
+                                meta.fast_input = Some(kcp.fast_input_handle());
                                 allow_err!(crate::server::create_tcp_connection(
                                     server, stream, peer, true, meta,
                                 ).await);
@@ -1663,7 +1668,7 @@ async fn udp_nat_listen(
     let func = async {
         socket.connect(peer_addr).await?;
         let init_packet = crate::punch_udp(socket.clone(), true).await?;
-        let stream = crate::kcp_stream::KcpStream::accept(
+        let (kcp, stream) = crate::kcp_stream::KcpStream::accept(
             socket,
             Duration::from_millis(CONNECT_TIMEOUT as _),
             init_packet,
@@ -1672,7 +1677,9 @@ async fn udp_nat_listen(
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);
-        crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
+        let mut meta = meta;
+        meta.fast_input = Some(kcp.fast_input_handle());
+        crate::server::create_tcp_connection(server, stream, peer_addr_v4, true, meta).await?;
         Ok(())
     };
     func.await.map_err(|e: anyhow::Error| {

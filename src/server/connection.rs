@@ -546,7 +546,10 @@ impl Connection {
         let super::ConnectionMeta {
             control_permissions,
             controlled_context,
+            fast_input,
         } = meta;
+        let mut fast_input_rx = fast_input.and_then(|handle| handle.take_receiver());
+        let mut fast_rel_tracker = crate::kcp_fec::RelativeDeltaTracker::default();
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -1059,6 +1062,50 @@ impl Connection {
                         _ => {}
                     }
                 },
+                Some(first_evt) = async {
+                    match fast_input_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let mut latest_abs = None;
+                    let mut latest_rel = None;
+                    let mut record = |evt: crate::kcp_fec::FastInputEvent| match evt {
+                        crate::kcp_fec::FastInputEvent::AbsMove { x, y } => latest_abs = Some((x, y)),
+                        crate::kcp_fec::FastInputEvent::RelMove { cum_x, cum_y } => {
+                            latest_rel = Some((cum_x, cum_y))
+                        }
+                    };
+                    record(first_evt);
+                    if let Some(rx) = fast_input_rx.as_mut() {
+                        while let Ok(next_evt) = rx.try_recv() {
+                            record(next_evt);
+                        }
+                    }
+                    if conn.authorized && conn.port_forward_socket.is_none() {
+                        last_recv_time = Instant::now();
+                        conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
+                        if let Some((x, y)) = latest_abs {
+                            conn.dispatch_mouse_event(MouseEvent {
+                                mask: crate::input::MOUSE_TYPE_MOVE,
+                                x,
+                                y,
+                                ..Default::default()
+                            });
+                        }
+                        if let Some((cum_x, cum_y)) = latest_rel {
+                            let (dx, dy) = fast_rel_tracker.apply(cum_x, cum_y);
+                            if dx != 0 || dy != 0 {
+                                conn.dispatch_mouse_event(MouseEvent {
+                                    mask: crate::input::MOUSE_TYPE_MOVE_RELATIVE,
+                                    x: dx,
+                                    y: dy,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                },
                 res = conn.stream.next() => {
                     if let Some(res) = res {
                         match res {
@@ -1345,10 +1392,66 @@ impl Connection {
         }
         #[cfg(target_os = "macos")]
         reset_input_ondisconn();
+        let mut pending: std::collections::VecDeque<MessageInput> = std::collections::VecDeque::new();
         loop {
-            match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
+            let next_item = if let Some(v) = pending.pop_front() {
+                Ok(v)
+            } else {
+                receiver.recv_timeout(std::time::Duration::from_millis(500))
+            };
+            match next_item {
                 Ok(v) => match v {
-                    MessageInput::Mouse(mouse_input) => {
+                    MessageInput::Mouse(mut mouse_input) => {
+                        if mouse_input.msg.modifiers.is_empty()
+                            && mouse_input.msg.mask == crate::input::MOUSE_TYPE_MOVE
+                        {
+                            loop {
+                                match receiver.try_recv() {
+                                    Ok(MessageInput::Mouse(next_mouse))
+                                        if next_mouse.conn_id == mouse_input.conn_id
+                                            && next_mouse.simulate == mouse_input.simulate
+                                            && next_mouse.show_cursor == mouse_input.show_cursor
+                                            && next_mouse.msg.modifiers.is_empty()
+                                            && next_mouse.msg.mask
+                                                == crate::input::MOUSE_TYPE_MOVE =>
+                                    {
+                                        mouse_input = next_mouse;
+                                    }
+                                    Ok(other) => {
+                                        pending.push_back(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        } else if mouse_input.msg.modifiers.is_empty()
+                            && mouse_input.msg.mask == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                        {
+                            let mut sum_x = mouse_input.msg.x;
+                            let mut sum_y = mouse_input.msg.y;
+                            loop {
+                                match receiver.try_recv() {
+                                    Ok(MessageInput::Mouse(next_mouse))
+                                        if next_mouse.conn_id == mouse_input.conn_id
+                                            && next_mouse.simulate == mouse_input.simulate
+                                            && next_mouse.show_cursor == mouse_input.show_cursor
+                                            && next_mouse.msg.modifiers.is_empty()
+                                            && next_mouse.msg.mask
+                                                == crate::input::MOUSE_TYPE_MOVE_RELATIVE =>
+                                    {
+                                        sum_x = sum_x.saturating_add(next_mouse.msg.x);
+                                        sum_y = sum_y.saturating_add(next_mouse.msg.y);
+                                    }
+                                    Ok(other) => {
+                                        pending.push_back(other);
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            mouse_input.msg.x = sum_x;
+                            mouse_input.msg.y = sum_y;
+                        }
                         handle_mouse(
                             &mouse_input.msg,
                             mouse_input.conn_id,
@@ -2577,6 +2680,52 @@ impl Connection {
         s.send((Instant::now(), Arc::new(msg_out))).ok();
     }
 
+    #[allow(unused_mut)]
+    fn dispatch_mouse_event(&mut self, mut me: MouseEvent) {
+        if self.is_authed_view_camera_conn() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if !self.peer_keyboard_enabled() {
+            self.update_auto_disconnect_timer();
+            return;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
+            log::debug!("call_main_service_pointer_input fail:{}", e);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.peer_keyboard_enabled() {
+            if is_left_up(&me) {
+                CLICK_TIME.store(get_time(), Ordering::SeqCst);
+            } else {
+                MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+            }
+            #[cfg(target_os = "macos")]
+            self.retina.on_mouse_event(&mut me, self.display_idx);
+            self.input_mouse(
+                me,
+                self.inner.id(),
+                self.lr.my_name.clone(),
+                self.peer_argb,
+                true,
+                self.show_my_cursor,
+            );
+        } else if self.show_my_cursor {
+            #[cfg(target_os = "macos")]
+            self.retina.on_mouse_event(&mut me, self.display_idx);
+            self.input_mouse(
+                me,
+                self.inner.id(),
+                self.lr.my_name.clone(),
+                self.peer_argb,
+                false,
+                true,
+            );
+        }
+        self.update_auto_disconnect_timer();
+    }
+
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn input_mouse(
@@ -3416,50 +3565,8 @@ impl Connection {
                 return true;
             }
             match msg.union {
-                #[allow(unused_mut)]
-                Some(message::Union::MouseEvent(mut me)) => {
-                    if self.is_authed_view_camera_conn() {
-                        return true;
-                    }
-                    #[cfg(target_os = "android")]
-                    if !self.peer_keyboard_enabled() {
-                        self.update_auto_disconnect_timer();
-                        return true;
-                    }
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    if let Err(e) = call_main_service_pointer_input("mouse", me.mask, me.x, me.y) {
-                        log::debug!("call_main_service_pointer_input fail:{}", e);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if self.peer_keyboard_enabled() {
-                        if is_left_up(&me) {
-                            CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        } else {
-                            MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
-                        }
-                        #[cfg(target_os = "macos")]
-                        self.retina.on_mouse_event(&mut me, self.display_idx);
-                        self.input_mouse(
-                            me,
-                            self.inner.id(),
-                            self.lr.my_name.clone(),
-                            self.peer_argb,
-                            true,
-                            self.show_my_cursor,
-                        );
-                    } else if self.show_my_cursor {
-                        #[cfg(target_os = "macos")]
-                        self.retina.on_mouse_event(&mut me, self.display_idx);
-                        self.input_mouse(
-                            me,
-                            self.inner.id(),
-                            self.lr.my_name.clone(),
-                            self.peer_argb,
-                            false,
-                            true,
-                        );
-                    }
-                    self.update_auto_disconnect_timer();
+                Some(message::Union::MouseEvent(me)) => {
+                    self.dispatch_mouse_event(me);
                 }
                 Some(message::Union::PointerDeviceEvent(pde)) => {
                     if self.is_authed_view_camera_conn() {

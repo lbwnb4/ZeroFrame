@@ -770,6 +770,16 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
     let mut try_gdi = 1;
+    #[cfg(all(windows, feature = "vram"))]
+    let mut vram_recover_dxgi_frames: Option<u32> = if !encoder.input_texture()
+        && !last_portable_service_running
+        && vs.source.is_monitor()
+        && VRamEncoder::is_fallback_gdi(&sp.name())
+    {
+        Some(0)
+    } else {
+        None
+    };
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
@@ -1100,6 +1110,23 @@ fn run(vs: VideoService) -> ResultType<()> {
                     #[cfg(feature = "vram")]
                     if try_gdi > 0 && !c.is_gdi() {
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
+                    }
+                    #[cfg(all(windows, feature = "vram"))]
+                    if !c.is_gdi() {
+                        if let Some(count) = vram_recover_dxgi_frames.as_mut() {
+                            *count += 1;
+                            if *count >= 3 {
+                                VRamEncoder::set_fallback_gdi(sp.name(), false);
+                                if VRamEncoder::try_get(&c.device(), codec_format).is_some() {
+                                    log::info!(
+                                        "DXGI active for display {}; recovering zero-copy VRAM encoder",
+                                        display_idx
+                                    );
+                                    bail!("SWITCH");
+                                }
+                                vram_recover_dxgi_frames = None;
+                            }
+                        }
                     }
                     try_gdi = 0;
                 }

@@ -84,7 +84,7 @@ type PreparedConnection = (
     (i32, String),
 );
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::c_void,
     num::NonZeroI64,
     path::PathBuf,
@@ -127,6 +127,9 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    pending_ui: VecDeque<Data>,
+    fast_input_last_abs: Option<(i32, i32)>,
+    fast_input_rel_cum: (i32, i32),
     #[cfg(target_os = "android")]
     android_clip_file: crate::client::android_clip_file::AndroidClipFileReceiver,
 }
@@ -183,6 +186,9 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            pending_ui: VecDeque::new(),
+            fast_input_last_abs: None,
+            fast_input_rel_cum: (0, 0),
             #[cfg(target_os = "android")]
             android_clip_file: Default::default(),
         }
@@ -347,6 +353,13 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut direct_route_changed = false;
 
                 loop {
+                    if let Some(d) = self.pending_ui.pop_front() {
+                        let d = self.coalesce_ui_mouse(d);
+                        if !self.handle_msg_from_ui_with_kcp(d, &mut peer, kcp.as_ref()).await {
+                            break;
+                        }
+                        continue;
+                    }
                     tokio::select! {
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -396,7 +409,8 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
-                                if !self.handle_msg_from_ui(d, &mut peer).await {
+                                let d = self.coalesce_ui_mouse(d);
+                                if !self.handle_msg_from_ui_with_kcp(d, &mut peer, kcp.as_ref()).await {
                                     break;
                                 }
                             }
@@ -944,7 +958,85 @@ impl<T: InvokeUiSession> Remote<T> {
         });
     }
 
+    fn coalesce_ui_mouse(&mut self, data: Data) -> Data {
+        let Data::Message(mut msg) = data else {
+            return data;
+        };
+        let Some(message::Union::MouseEvent(me)) = msg.union.as_ref() else {
+            return Data::Message(msg);
+        };
+        if !me.modifiers.is_empty() {
+            return Data::Message(msg);
+        }
+        let kind = me.mask;
+        if kind == crate::input::MOUSE_TYPE_MOVE {
+            loop {
+                match self.receiver.try_recv() {
+                    Ok(Data::Message(next_msg)) => {
+                        let is_pure_abs = matches!(
+                            next_msg.union.as_ref(),
+                            Some(message::Union::MouseEvent(next_me))
+                                if next_me.mask == crate::input::MOUSE_TYPE_MOVE
+                                    && next_me.modifiers.is_empty()
+                        );
+                        if is_pure_abs {
+                            msg = next_msg;
+                        } else {
+                            self.pending_ui.push_back(Data::Message(next_msg));
+                            break;
+                        }
+                    }
+                    Ok(other) => {
+                        self.pending_ui.push_back(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        } else if kind == crate::input::MOUSE_TYPE_MOVE_RELATIVE {
+            let mut sum_x = me.x;
+            let mut sum_y = me.y;
+            loop {
+                match self.receiver.try_recv() {
+                    Ok(Data::Message(next_msg)) => {
+                        if let Some(message::Union::MouseEvent(next_me)) = next_msg.union.as_ref() {
+                            if next_me.mask == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                                && next_me.modifiers.is_empty()
+                            {
+                                sum_x = sum_x.saturating_add(next_me.x);
+                                sum_y = sum_y.saturating_add(next_me.y);
+                                continue;
+                            }
+                        }
+                        self.pending_ui.push_back(Data::Message(next_msg));
+                        break;
+                    }
+                    Ok(other) => {
+                        self.pending_ui.push_back(other);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(message::Union::MouseEvent(me_mut)) = msg.union.as_mut() {
+                me_mut.x = sum_x;
+                me_mut.y = sum_y;
+            }
+        }
+        Data::Message(msg)
+    }
+
+    #[cfg(test)]
     async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+        self.handle_msg_from_ui_with_kcp(data, peer, None).await
+    }
+
+    async fn handle_msg_from_ui_with_kcp(
+        &mut self,
+        data: Data,
+        peer: &mut Stream,
+        kcp: Option<&crate::kcp_stream::KcpStream>,
+    ) -> bool {
         match data {
             Data::Close => {
                 self.send_close_reason(peer, "").await;
@@ -1032,6 +1124,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.last_auto_fps = None;
                                 for thread in self.video_threads.values_mut() {
                                     thread.fps_control.idle_counter = 0;
+                                    thread.fps_control.backlog_counter = 0;
                                 }
                             }
                         }
@@ -1047,6 +1140,51 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ => {}
                     },
+                    Some(message::Union::MouseEvent(me)) if self.is_connected => {
+                        if let Some(kcp) = kcp.filter(|k| k.fast_input_ready()) {
+                            if me.modifiers.is_empty() && me.mask == crate::input::MOUSE_TYPE_MOVE {
+                                if kcp.try_send_fast_input(crate::kcp_fec::FastInputEvent::AbsMove {
+                                    x: me.x,
+                                    y: me.y,
+                                }) {
+                                    self.fast_input_last_abs = Some((me.x, me.y));
+                                    return true;
+                                }
+                            } else if me.modifiers.is_empty()
+                                && me.mask == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                            {
+                                let cum_x = self.fast_input_rel_cum.0.wrapping_add(me.x);
+                                let cum_y = self.fast_input_rel_cum.1.wrapping_add(me.y);
+                                if kcp.try_send_fast_input(crate::kcp_fec::FastInputEvent::RelMove {
+                                    cum_x,
+                                    cum_y,
+                                }) {
+                                    self.fast_input_rel_cum = (cum_x, cum_y);
+                                    return true;
+                                }
+                            } else if matches!(
+                                me.mask & crate::input::MOUSE_TYPE_MASK,
+                                crate::input::MOUSE_TYPE_DOWN
+                                    | crate::input::MOUSE_TYPE_UP
+                                    | crate::input::MOUSE_TYPE_WHEEL
+                            ) {
+                                // Ensure clicks/wheel land on the exact latest cursor position even if the
+                                // preceding UDP fast-input move packet was dropped on a lossy link.
+                                if let Some((lx, ly)) = self.fast_input_last_abs.take() {
+                                    let mut sync_msg = Message::new();
+                                    sync_msg.set_mouse_event(MouseEvent {
+                                        mask: crate::input::MOUSE_TYPE_MOVE,
+                                        x: lx,
+                                        y: ly,
+                                        ..Default::default()
+                                    });
+                                    allow_err!(peer.send(&sync_msg).await);
+                                }
+                            }
+                        } else if me.mask == crate::input::MOUSE_TYPE_MOVE {
+                            self.fast_input_last_abs = None;
+                        }
+                    }
                     _ => {}
                 }
                 allow_err!(peer.send(&msg).await);
@@ -1801,12 +1939,30 @@ impl<T: InvokeUiSession> Remote<T> {
                 return None;
             }
             let backlog_threshold = if lan_or_relay { 2 } else { 1 };
-            if len > backlog_threshold && last_auto_fps > limited_fps
-                || len > std::cmp::max(backlog_threshold, decode_fps / 2)
-            {
+            let severe_backlog = if lan_or_relay {
+                len > std::cmp::max(6, decode_fps / 3)
+            } else {
+                len > std::cmp::max(backlog_threshold, decode_fps / 2)
+            };
+            let mild_backlog = len > backlog_threshold && last_auto_fps > limited_fps;
+            if severe_backlog {
                 ctl.idle_counter = 0;
+                ctl.backlog_counter = 0;
                 return Some(false);
             }
+            if mild_backlog {
+                ctl.idle_counter = 0;
+                if lan_or_relay {
+                    ctl.backlog_counter += 1;
+                    if ctl.backlog_counter >= 2 {
+                        ctl.backlog_counter = 0;
+                        return Some(false);
+                    }
+                    return None;
+                }
+                return Some(false);
+            }
+            ctl.backlog_counter = 0;
             if len <= 1 {
                 ctl.idle_counter += 1;
                 let step_margin = if lan_or_relay { 1 } else { 3 };
@@ -1849,7 +2005,11 @@ impl<T: InvokeUiSession> Remote<T> {
         for (display, thread) in self.video_threads.iter_mut() {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
-            let tolerable = std::cmp::max(45, std::cmp::min(min_decode_fps, video_queue.capacity() / 2));
+            let tolerable = if lan_or_relay {
+                std::cmp::max(12, std::cmp::min(min_decode_fps / 3, 24))
+            } else {
+                std::cmp::max(45, std::cmp::min(min_decode_fps, video_queue.capacity() / 2))
+            };
             if ctl.refresh_times < 20 // enough
                     && (video_queue.len() > tolerable
                             && ctl.last_refresh_instant.map(|t| t.elapsed().as_secs() > 30).unwrap_or(true))
@@ -3379,6 +3539,7 @@ struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
     idle_counter: usize,
+    backlog_counter: usize,
     inactive_counter: usize,
 }
 

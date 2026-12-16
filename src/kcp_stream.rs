@@ -1,8 +1,12 @@
+use crate::kcp_fec::{
+    derive_fast_input_key, open_fast_input, seal_fast_input, FastInputEvent,
+};
 use hbb_common::{
     anyhow,
     bytes::{Bytes, BytesMut},
     bytes_codec::BytesCodec,
     config, log,
+    sodiumoxide::crypto::secretbox,
     tcp::{DynTcpStream, FramedStream},
     tokio::{self, net::UdpSocket, sync::mpsc, sync::oneshot},
     tokio_util, ResultType, Stream,
@@ -12,12 +16,43 @@ use kcp_sys::{
     packet_def::{KcpPacket, KcpPacketHeader},
     stream,
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+const FAST_INPUT_REL_TAIL_DELAY: Duration = Duration::from_millis(4);
+
+#[derive(Clone)]
+pub struct KcpFastInputHandle {
+    key: Arc<Mutex<Option<secretbox::Key>>>,
+    rx_in: Arc<Mutex<Option<mpsc::UnboundedReceiver<FastInputEvent>>>>,
+}
+
+impl KcpFastInputHandle {
+    pub fn set_key(&self, session_key: &[u8; 32]) {
+        if let Ok(mut guard) = self.key.lock() {
+            *guard = Some(derive_fast_input_key(session_key));
+        }
+    }
+
+    pub fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<FastInputEvent>> {
+        self.rx_in.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
 
 pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
     stop_sender: Option<oneshot::Sender<()>>,
+    fast_input_key: Arc<Mutex<Option<secretbox::Key>>>,
+    fast_input_peer_capable: Arc<AtomicBool>,
+    fast_input_tx: mpsc::UnboundedSender<FastInputEvent>,
+    fast_input_handle: KcpFastInputHandle,
 }
 
 const KCP_UDP_BUF_SIZE: i32 = 2 * 1024 * 1024;
@@ -138,7 +173,7 @@ impl KcpStream {
         let cc_enabled = crate::get_kcp_cc_enabled();
         endpoint.set_kcp_config_factory(Box::new(move |conv| {
             let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
-            config.interval = Some(5);
+            config.interval = Some(2);
             config.sndwnd = Some(KCP_TURBO_SNDWND);
             config.rcvwnd = Some(KCP_TURBO_RCVWND);
             if cc_enabled {
@@ -146,6 +181,32 @@ impl KcpStream {
             }
             config
         }));
+    }
+
+    pub fn set_fast_input_key(&self, session_key: &[u8; 32]) {
+        if let Ok(mut guard) = self.fast_input_key.lock() {
+            *guard = Some(derive_fast_input_key(session_key));
+        }
+    }
+
+    pub fn fast_input_ready(&self) -> bool {
+        self.fast_input_peer_capable.load(Ordering::Acquire)
+            && self
+                .fast_input_key
+                .lock()
+                .map(|guard| guard.is_some())
+                .unwrap_or(false)
+    }
+
+    pub fn try_send_fast_input(&self, event: FastInputEvent) -> bool {
+        if !self.fast_input_ready() {
+            return false;
+        }
+        self.fast_input_tx.send(event).is_ok()
+    }
+
+    pub fn fast_input_handle(&self) -> KcpFastInputHandle {
+        self.fast_input_handle.clone()
     }
 
     /// How long since a valid packet was last received from the peer, or `None` once the
@@ -182,12 +243,30 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
+        let fast_input_key = Arc::new(Mutex::new(None));
+        let fast_input_peer_capable = Arc::new(AtomicBool::new(false));
+        let (fast_input_tx, fast_input_rx) = mpsc::unbounded_channel();
+        let (fast_input_in_tx, fast_input_in_rx) = mpsc::unbounded_channel();
+        let fast_input_handle = KcpFastInputHandle {
+            key: fast_input_key.clone(),
+            rx_in: Arc::new(Mutex::new(Some(fast_input_in_rx))),
+        };
         if let Some(packet) = init_packet {
             if packet.len() >= std::mem::size_of::<KcpPacketHeader>() {
                 input.send(packet.into()).await?;
             }
         }
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        Self::kcp_io(
+            udp_socket.clone(),
+            input,
+            output,
+            stop_receiver,
+            fast_input_key.clone(),
+            fast_input_peer_capable.clone(),
+            fast_input_rx,
+            fast_input_in_tx,
+        )
+        .await;
 
         let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
@@ -196,6 +275,10 @@ impl KcpStream {
                     endpoint,
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    fast_input_key,
+                    fast_input_peer_capable,
+                    fast_input_tx,
+                    fast_input_handle,
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -220,7 +303,25 @@ impl KcpStream {
                 .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
         );
         let (stop_sender, stop_receiver) = oneshot::channel();
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let fast_input_key = Arc::new(Mutex::new(None));
+        let fast_input_peer_capable = Arc::new(AtomicBool::new(false));
+        let (fast_input_tx, fast_input_rx) = mpsc::unbounded_channel();
+        let (fast_input_in_tx, fast_input_in_rx) = mpsc::unbounded_channel();
+        let fast_input_handle = KcpFastInputHandle {
+            key: fast_input_key.clone(),
+            rx_in: Arc::new(Mutex::new(Some(fast_input_in_rx))),
+        };
+        Self::kcp_io(
+            udp_socket.clone(),
+            input,
+            output,
+            stop_receiver,
+            fast_input_key.clone(),
+            fast_input_peer_capable.clone(),
+            fast_input_rx,
+            fast_input_in_tx,
+        )
+        .await;
 
         let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
@@ -229,6 +330,10 @@ impl KcpStream {
                     endpoint,
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    fast_input_key,
+                    fast_input_peer_capable,
+                    fast_input_tx,
+                    fast_input_handle,
                 },
                 Self::create_framed(stream, udp_socket.local_addr().ok()),
             ))
@@ -242,21 +347,56 @@ impl KcpStream {
         input: mpsc::Sender<KcpPacket>,
         mut output: mpsc::Receiver<KcpPacket>,
         mut stop_receiver: oneshot::Receiver<()>,
+        fast_input_key: Arc<Mutex<Option<secretbox::Key>>>,
+        fast_input_peer_capable: Arc<AtomicBool>,
+        mut fast_input_rx: mpsc::UnboundedReceiver<FastInputEvent>,
+        fast_input_in_tx: mpsc::UnboundedSender<FastInputEvent>,
     ) {
         let udp = udp_socket.clone();
         tokio::spawn(async move {
             let mut buf = vec![0; 1600];
             let mut shaper = crate::kcp_fec::KcpLinkShaper::default();
+            let mut fast_tx_seq = 0u64;
+            let mut fast_rx_seq = 0u64;
+            let mut rel_tail: Option<(Instant, FastInputEvent)> = None;
             // Socket errors are ICMP unreachable on a connected UDP socket — advisory, and
             // routine while a hole forms — so treat them as loss and let KCP's pong timeout reap
             // a link that is really dead. One throttle PER DIRECTION: the error is reported once
             // and cleared, so send-ok/recv-err alternates and a shared counter never fires.
             loop {
-                let next_tick = tokio::time::Instant::from_std(shaper.next_timer());
+                let mut deadline = shaper.next_timer();
+                if let Some((tail_at, _)) = rel_tail {
+                    deadline = deadline.min(tail_at);
+                }
+                let next_tick = tokio::time::Instant::from_std(deadline);
                 tokio::select! {
+                    biased;
                     _ = &mut stop_receiver => {
                         log::debug!("KCP io loop received stop signal");
                         break;
+                    }
+                    Some(first_evt) = fast_input_rx.recv() => {
+                        let mut latest_abs: Option<FastInputEvent> = None;
+                        let mut latest_rel: Option<FastInputEvent> = None;
+                        let mut record = |evt: FastInputEvent| match evt {
+                            FastInputEvent::AbsMove { .. } => latest_abs = Some(evt),
+                            FastInputEvent::RelMove { .. } => latest_rel = Some(evt),
+                        };
+                        record(first_evt);
+                        while let Ok(next_evt) = fast_input_rx.try_recv() {
+                            record(next_evt);
+                        }
+                        let key = fast_input_key.lock().ok().and_then(|guard| guard.clone());
+                        if let Some(key) = key {
+                            for evt in [latest_abs, latest_rel].into_iter().flatten() {
+                                fast_tx_seq = fast_tx_seq.wrapping_add(1).max(1);
+                                let pkt = seal_fast_input(&key, fast_tx_seq, evt);
+                                let _ = udp.send(&pkt).await;
+                                if matches!(evt, FastInputEvent::RelMove { .. }) {
+                                    rel_tail = Some((Instant::now() + FAST_INPUT_REL_TAIL_DELAY, evt));
+                                }
+                            }
+                        }
                     }
                     Some(data) = output.recv() => {
                         let now = std::time::Instant::now();
@@ -273,9 +413,21 @@ impl KcpStream {
                     result = udp.recv_from(&mut buf) => {
                         match result {
                             Ok((size, _)) => {
-                                let (kcp_pkts, ctrl_reply) = shaper.on_udp_ingress(&buf[..size]);
-                                if let Some(reply) = ctrl_reply {
+                                let (kcp_pkts, ctrl_replies, fast_pkt) =
+                                    shaper.on_udp_ingress_full(&buf[..size]);
+                                if shaper.peer_fast_input_capable() {
+                                    fast_input_peer_capable.store(true, Ordering::Release);
+                                }
+                                for reply in ctrl_replies {
                                     let _ = udp.send(&reply).await;
+                                }
+                                if let Some(raw_fast) = fast_pkt {
+                                    let key = fast_input_key.lock().ok().and_then(|guard| guard.clone());
+                                    if let Some(key) = key {
+                                        if let Some(evt) = open_fast_input(&key, &raw_fast, &mut fast_rx_seq) {
+                                            let _ = fast_input_in_tx.send(evt);
+                                        }
+                                    }
                                 }
                                 for pkt in kcp_pkts {
                                     if pkt.len() >= std::mem::size_of::<KcpPacketHeader>() {
@@ -293,6 +445,17 @@ impl KcpStream {
                     }
                     _ = tokio::time::sleep_until(next_tick) => {
                         let now = std::time::Instant::now();
+                        if let Some((tail_at, evt)) = rel_tail {
+                            if now >= tail_at {
+                                rel_tail = None;
+                                let key = fast_input_key.lock().ok().and_then(|guard| guard.clone());
+                                if let Some(key) = key {
+                                    fast_tx_seq = fast_tx_seq.wrapping_add(1).max(1);
+                                    let pkt = seal_fast_input(&key, fast_tx_seq, evt);
+                                    let _ = udp.send(&pkt).await;
+                                }
+                            }
+                        }
                         for pkt in shaper.on_tick(now) {
                             if let Err(e) = udp.send(&pkt).await {
                                 if let Some(n) = KCP_SEND_ERR_LOG.due() {
@@ -424,5 +587,38 @@ mod tests {
             }
         }
         assert_eq!(got, N, "graceful close lost frames");
+    }
+
+    #[tokio::test]
+    async fn test_kcp_stream_fast_input_sideband_roundtrip() {
+        let ((client_kcp, _stream_a), (server_kcp, _stream_b)) = establish().await;
+        let session_key = [0x5Au8; 32];
+        client_kcp.set_fast_input_key(&session_key);
+        let server_handle = server_kcp.fast_input_handle();
+        server_handle.set_key(&session_key);
+        let mut server_rx = server_handle.take_receiver().expect("fast input receiver");
+
+        // Wait briefly for the 50ms ZFFI capability beacon exchange.
+        let ready = tokio::time::timeout(Duration::from_secs(2), async {
+            while !client_kcp.fast_input_ready() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(ready.is_ok(), "fast input beacon should negotiate capability");
+
+        assert!(client_kcp.try_send_fast_input(FastInputEvent::AbsMove { x: 640, y: 360 }));
+        let got = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+            .await
+            .expect("recv abs move")
+            .expect("event");
+        assert_eq!(got, FastInputEvent::AbsMove { x: 640, y: 360 });
+
+        assert!(client_kcp.try_send_fast_input(FastInputEvent::RelMove { cum_x: 15, cum_y: -8 }));
+        let got_rel = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
+            .await
+            .expect("recv rel move")
+            .expect("event");
+        assert_eq!(got_rel, FastInputEvent::RelMove { cum_x: 15, cum_y: -8 });
     }
 }

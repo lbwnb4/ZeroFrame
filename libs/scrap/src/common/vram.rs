@@ -336,6 +336,13 @@ impl VRamEncoder {
                 .remove(&video_service_name);
         }
     }
+
+    pub fn is_fallback_gdi(video_service_name: &str) -> bool {
+        FALLBACK_GDI_DISPLAYS
+            .lock()
+            .map(|set| set.contains(video_service_name))
+            .unwrap_or(false)
+    }
 }
 
 pub struct VRamDecoder {

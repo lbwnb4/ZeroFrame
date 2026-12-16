@@ -1618,7 +1618,14 @@ impl Client {
                 let socket = crate::connection_policy::bind_physical_udp(SocketAddr::new(local_addr.ip(), 0)).await?;
                 socket.connect(peer).await?;
                 let (kcp, mut stream) = KcpStream::connect(Arc::new(socket), attempt).await?;
-                let pk = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut stream).await?;
+                let pk = Self::secure_connection_with_kcp(
+                    peer_id,
+                    signed_id_pk.clone(),
+                    key,
+                    &mut stream,
+                    Some(&kcp),
+                )
+                .await?;
                 Ok::<_, hbb_common::anyhow::Error>((stream, pk, kcp))
             }).await;
             match result {
@@ -1752,7 +1759,14 @@ impl Client {
             start.elapsed(),
             punch_type
         );
-        let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
+        let res = Self::secure_connection_with_kcp(
+            peer_id,
+            signed_id_pk.clone(),
+            key,
+            &mut conn,
+            if direct { kcp.as_ref() } else { None },
+        )
+        .await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
             Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
@@ -1829,6 +1843,16 @@ impl Client {
         signed_id_pk: Vec<u8>,
         key: &str,
         conn: &mut Stream,
+    ) -> ResultType<Option<Vec<u8>>> {
+        Self::secure_connection_with_kcp(peer_id, signed_id_pk, key, conn, None).await
+    }
+
+    async fn secure_connection_with_kcp(
+        peer_id: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn: &mut Stream,
+        kcp: Option<&KcpStream>,
     ) -> ResultType<Option<Vec<u8>>> {
         let rs_pk = get_rs_pk(if key.is_empty() {
             config::RS_PUB_KEY
@@ -1909,6 +1933,7 @@ impl Client {
                                     ..Default::default()
                                 });
                                 timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+                                let raw_key = key.0;
                                 conn.set_negotiated_key(
                                     key,
                                     true,
@@ -1919,6 +1944,9 @@ impl Client {
                                         picked,
                                     },
                                 )?;
+                                if let Some(kcp) = kcp {
+                                    kcp.set_fast_input_key(&raw_key);
+                                }
                             } else {
                                 if is_webrtc {
                                     bail!("WebRTC handshake id mismatch (possible MITM)");
@@ -1985,9 +2013,9 @@ impl Client {
     }
 
     async fn secure_udp_candidate(
-        peer: &str, signed_id: Vec<u8>, key: &str, stream: &mut Stream, _kcp: Option<&KcpStream>,
+        peer: &str, signed_id: Vec<u8>, key: &str, stream: &mut Stream, kcp: Option<&KcpStream>,
     ) -> ResultType<Option<Vec<u8>>> {
-        let pk = Self::secure_connection(peer, signed_id, key, stream).await?;
+        let pk = Self::secure_connection_with_kcp(peer, signed_id, key, stream, kcp).await?;
         if !stream.is_secured() {
             bail!("UDP peer authentication failed");
         }
@@ -4286,6 +4314,17 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// # Arguments
 ///
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
+const MAX_SKIPPED_STALE_RENDERS: usize = 6;
+
+#[inline]
+fn should_skip_stale_render(
+    queued_frames: usize,
+    skipped_renders: usize,
+    discard_queue: bool,
+) -> bool {
+    queued_frames > 0 && skipped_renders < MAX_SKIPPED_STALE_RENDERS && !discard_queue
+}
+
 pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
@@ -4313,6 +4352,7 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut skipped_renders = 0usize;
         #[cfg(all(target_os = "android", feature = "hwcodec"))]
         let mut active_surface = None;
         loop {
@@ -4403,14 +4443,33 @@ pub fn start_video_thread<F, T>(
                                     #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
                                     let render_count = 1usize;
                                     let decode_state = (format, handler.decoder.uses_hardware_decoding());
-                                    for _ in 0..render_count {
-                                        video_callback(
-                                            display,
-                                            &mut handler.rgb,
-                                            handler.texture.texture,
-                                            pixelbuffer,
-                                            decode_state,
-                                        );
+                                    let queued_frames =
+                                        video_queue.read().map(|q| q.len()).unwrap_or(0);
+                                    let is_discarding =
+                                        discard_queue.read().map(|d| *d).unwrap_or(false);
+                                    #[cfg(all(target_os = "android", feature = "hwcodec"))]
+                                    let allow_skip = active_surface.is_none();
+                                    #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
+                                    let allow_skip = true;
+                                    if allow_skip
+                                        && should_skip_stale_render(
+                                            queued_frames,
+                                            skipped_renders,
+                                            is_discarding,
+                                        )
+                                    {
+                                        skipped_renders += 1;
+                                    } else {
+                                        skipped_renders = 0;
+                                        for _ in 0..render_count {
+                                            video_callback(
+                                                display,
+                                                &mut handler.rgb,
+                                                handler.texture.texture,
+                                                pixelbuffer,
+                                                decode_state,
+                                            );
+                                        }
                                     }
 
                                     // chroma
@@ -6349,5 +6408,22 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[test]
+    fn test_should_skip_stale_render_bounds_skip_burst() {
+        assert!(!super::should_skip_stale_render(0, 0, false));
+        assert!(super::should_skip_stale_render(2, 0, false));
+        assert!(super::should_skip_stale_render(
+            1,
+            super::MAX_SKIPPED_STALE_RENDERS - 1,
+            false
+        ));
+        assert!(!super::should_skip_stale_render(
+            3,
+            super::MAX_SKIPPED_STALE_RENDERS,
+            false
+        ));
+        assert!(!super::should_skip_stale_render(3, 0, true));
     }
 }

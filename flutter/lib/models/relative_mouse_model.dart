@@ -164,11 +164,11 @@ class RelativeMouseModel {
   // Incremented on each enable attempt, callbacks check if token still matches.
   int _enableRequestId = 0;
 
-  // Throttle buffer for batching mouse move messages (reduces network flooding).
+  // Throttle buffer for batching high-rate mouse move messages (250Hz, leading-edge).
   int _pendingDeltaX = 0;
   int _pendingDeltaY = 0;
   Timer? _throttleTimer;
-  static const Duration _throttleInterval = Duration(milliseconds: 16);
+  static const Duration _throttleInterval = Duration(milliseconds: 4);
 
   // Size of the remote image widget (for center calculation)
   Size? _imageWidgetSize;
@@ -573,13 +573,21 @@ class RelativeMouseModel {
     final delta = _accumulator.add(dx, dy, maxDelta: kMaxRelativeMouseDelta);
     if (delta == null) return;
 
-    // Buffer the delta for throttled sending.
+    // Buffer the delta and flush immediately on leading edge, coalescing bursts at 4ms.
     _pendingDeltaX += delta.x;
     _pendingDeltaY += delta.y;
 
-    // Start or refresh the throttle timer.
     if (_throttleTimer == null || !_throttleTimer!.isActive) {
-      _throttleTimer = Timer(_throttleInterval, () => _flushPendingDelta());
+      unawaited(_flushPendingDelta());
+      _throttleTimer = Timer(_throttleInterval, _onThrottleTick);
+    }
+  }
+
+  void _onThrottleTick() {
+    _throttleTimer = null;
+    if (_pendingDeltaX != 0 || _pendingDeltaY != 0) {
+      unawaited(_flushPendingDelta());
+      _throttleTimer = Timer(_throttleInterval, _onThrottleTick);
     }
   }
 

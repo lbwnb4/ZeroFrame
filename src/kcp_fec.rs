@@ -1,4 +1,7 @@
-use hbb_common::bytes::{BufMut, Bytes, BytesMut};
+use hbb_common::{
+    bytes::{BufMut, Bytes, BytesMut},
+    sodiumoxide::crypto::{hash::sha256, secretbox},
+};
 use kcp_sys::packet_def::KcpPacketHeader;
 use std::{
     collections::{HashMap, VecDeque},
@@ -9,10 +12,19 @@ use std::{
 const MAGIC_CTRL: [u8; 4] = *b"ZFFC";
 const MAGIC_DATA: [u8; 4] = *b"ZFFD";
 const MAGIC_PARITY: [u8; 4] = *b"ZFFP";
+const MAGIC_FAST_INPUT: [u8; 4] = *b"ZFFI";
 
 pub const FEC_CTRL_LEN: usize = 12;
 const FEC_HEADER_LEN: usize = 12;
 const FEC_VERSION: u8 = 2;
+
+const FAST_INPUT_VERSION: u8 = 1;
+pub const FAST_INPUT_BEACON_LEN: usize = 8;
+const FAST_INPUT_PLAINTEXT_LEN: usize = 10;
+const FAST_INPUT_WIRE_LEN: usize = 4 + 8 + FAST_INPUT_PLAINTEXT_LEN + secretbox::MACBYTES;
+const FAST_INPUT_KIND_ABS_MOVE: u8 = 1;
+const FAST_INPUT_KIND_REL_MOVE: u8 = 2;
+const FAST_INPUT_DIR_C2S: u8 = 1;
 
 const CTRL_KIND_HELLO: u8 = 1;
 const CTRL_KIND_STATS: u8 = 2;
@@ -30,10 +42,10 @@ const FEC_MIN_SHARDS: u8 = 2;
 const FEC_MAX_SHARDS: u8 = 12;
 const FEC_LIGHT_SHARDS: u8 = 6; // ~16.7% parity
 const FEC_MEDIUM_SHARDS: u8 = 5; // 20% parity
-const FEC_PARTIAL_FLUSH_DELAY: Duration = Duration::from_millis(6);
+const FEC_PARTIAL_FLUSH_DELAY: Duration = Duration::from_millis(3);
 const FEC_MAX_DECODE_GROUPS: usize = 48;
 const FEC_CTRL_INTERVAL: Duration = Duration::from_secs(1);
-const FEC_CLEAN_DECAY_SECS: u32 = 5;
+const FEC_CLEAN_DECAY_SECS: u32 = 10;
 
 const NO_LOSS_SENTINEL: u32 = u32::MAX;
 
@@ -134,12 +146,108 @@ pub fn build_ctrl_packet(
     buf.freeze()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FastInputEvent {
+    AbsMove { x: i32, y: i32 },
+    RelMove { cum_x: i32, cum_y: i32 },
+}
+
+#[derive(Default, Debug)]
+pub struct RelativeDeltaTracker {
+    last_cum: (i32, i32),
+}
+
+impl RelativeDeltaTracker {
+    pub fn apply(&mut self, cum_x: i32, cum_y: i32) -> (i32, i32) {
+        let dx = cum_x.wrapping_sub(self.last_cum.0);
+        let dy = cum_y.wrapping_sub(self.last_cum.1);
+        self.last_cum = (cum_x, cum_y);
+        (dx, dy)
+    }
+}
+
+pub fn derive_fast_input_key(session_key: &[u8; 32]) -> secretbox::Key {
+    let mut material = [0u8; 22 + 32];
+    material[..22].copy_from_slice(b"ZeroFrame-FastInput-v1");
+    material[22..].copy_from_slice(session_key);
+    let digest = sha256::hash(&material);
+    secretbox::Key(digest.0)
+}
+
+fn fast_input_nonce(seq: u64) -> secretbox::Nonce {
+    let mut nonce = [0u8; secretbox::NONCEBYTES];
+    nonce[..4].copy_from_slice(&MAGIC_FAST_INPUT);
+    nonce[4] = FAST_INPUT_DIR_C2S;
+    nonce[16..24].copy_from_slice(&seq.to_le_bytes());
+    secretbox::Nonce(nonce)
+}
+
+pub fn build_fast_input_beacon() -> Bytes {
+    let mut buf = BytesMut::with_capacity(FAST_INPUT_BEACON_LEN);
+    buf.put_slice(&MAGIC_FAST_INPUT);
+    buf.put_u8(FAST_INPUT_VERSION);
+    buf.put_u8(0);
+    buf.put_u16_le(0);
+    buf.freeze()
+}
+
+pub fn seal_fast_input(key: &secretbox::Key, seq: u64, event: FastInputEvent) -> Bytes {
+    let mut pt = [0u8; FAST_INPUT_PLAINTEXT_LEN];
+    match event {
+        FastInputEvent::AbsMove { x, y } => {
+            pt[0] = FAST_INPUT_KIND_ABS_MOVE;
+            pt[2..6].copy_from_slice(&x.to_le_bytes());
+            pt[6..10].copy_from_slice(&y.to_le_bytes());
+        }
+        FastInputEvent::RelMove { cum_x, cum_y } => {
+            pt[0] = FAST_INPUT_KIND_REL_MOVE;
+            pt[2..6].copy_from_slice(&cum_x.to_le_bytes());
+            pt[6..10].copy_from_slice(&cum_y.to_le_bytes());
+        }
+    }
+    let ct = secretbox::seal(&pt, &fast_input_nonce(seq), key);
+    let mut pkt = BytesMut::with_capacity(FAST_INPUT_WIRE_LEN);
+    pkt.put_slice(&MAGIC_FAST_INPUT);
+    pkt.put_u64_le(seq);
+    pkt.put_slice(&ct);
+    pkt.freeze()
+}
+
+pub fn open_fast_input(
+    key: &secretbox::Key,
+    packet: &[u8],
+    last_rx_seq: &mut u64,
+) -> Option<FastInputEvent> {
+    if packet.len() != FAST_INPUT_WIRE_LEN || packet[..4] != MAGIC_FAST_INPUT {
+        return None;
+    }
+    let seq = u64::from_le_bytes(packet[4..12].try_into().ok()?);
+    if seq == 0 || seq <= *last_rx_seq {
+        return None;
+    }
+    let pt = secretbox::open(&packet[12..], &fast_input_nonce(seq), key).ok()?;
+    if pt.len() != FAST_INPUT_PLAINTEXT_LEN {
+        return None;
+    }
+    let a = i32::from_le_bytes(pt[2..6].try_into().ok()?);
+    let b = i32::from_le_bytes(pt[6..10].try_into().ok()?);
+    let evt = match pt[0] {
+        FAST_INPUT_KIND_ABS_MOVE => FastInputEvent::AbsMove { x: a, y: b },
+        FAST_INPUT_KIND_REL_MOVE => FastInputEvent::RelMove { cum_x: a, cum_y: b },
+        _ => return None,
+    };
+    *last_rx_seq = seq;
+    Some(evt)
+}
+
 pub enum DecodedIngress {
     Ctrl {
         kind: u8,
         peer_rx_loss_permille: Option<u16>,
         remote_tx_udp_total: u32,
     },
+    FastInputBeacon,
+    FastInput(Bytes),
     Kcp(Vec<BytesMut>),
     Ignore,
 }
@@ -186,6 +294,7 @@ pub struct FecDecoder {
     groups: HashMap<u32, FecGroup>,
     order: VecDeque<u32>,
     peer_capable: bool,
+    peer_fast_input_capable: bool,
     recovered_since_report: u16,
 }
 
@@ -195,6 +304,7 @@ impl Default for FecDecoder {
             groups: HashMap::new(),
             order: VecDeque::new(),
             peer_capable: false,
+            peer_fast_input_capable: false,
             recovered_since_report: 0,
         }
     }
@@ -203,6 +313,10 @@ impl Default for FecDecoder {
 impl FecDecoder {
     pub fn peer_capable(&self) -> bool {
         self.peer_capable
+    }
+
+    pub fn peer_fast_input_capable(&self) -> bool {
+        self.peer_fast_input_capable
     }
 
     pub fn take_recovered_count(&mut self) -> u16 {
@@ -228,6 +342,19 @@ impl FecDecoder {
     }
 
     pub fn decode(&mut self, buf: &[u8]) -> DecodedIngress {
+        if buf.len() == FAST_INPUT_BEACON_LEN
+            && buf[..4] == MAGIC_FAST_INPUT
+            && buf[4] == FAST_INPUT_VERSION
+        {
+            self.peer_fast_input_capable = true;
+            return DecodedIngress::FastInputBeacon;
+        }
+
+        if buf.len() == FAST_INPUT_WIRE_LEN && buf[..4] == MAGIC_FAST_INPUT {
+            self.peer_fast_input_capable = true;
+            return DecodedIngress::FastInput(Bytes::copy_from_slice(buf));
+        }
+
         if buf.len() == FEC_CTRL_LEN && buf[..4] == MAGIC_CTRL && buf[5] == FEC_VERSION {
             self.peer_capable = true;
             let kind = buf[4];
@@ -605,6 +732,7 @@ pub struct KcpLinkShaper {
     rx_loss_history: VecDeque<u16>,
     my_rx_wire_loss_permille: Option<u16>,
     owns_global_loss: bool,
+    replied_fast_input_beacon: bool,
     next_ctrl_at: Instant,
 }
 
@@ -621,6 +749,7 @@ impl Default for KcpLinkShaper {
             rx_loss_history: VecDeque::with_capacity(3),
             my_rx_wire_loss_permille: None,
             owns_global_loss: false,
+            replied_fast_input_beacon: false,
             next_ctrl_at: Instant::now() + Duration::from_millis(50),
         }
     }
@@ -703,7 +832,16 @@ impl KcpLinkShaper {
         immediate
     }
 
+    pub fn peer_fast_input_capable(&self) -> bool {
+        self.decoder.peer_fast_input_capable()
+    }
+
     pub fn on_udp_ingress(&mut self, buf: &[u8]) -> (Vec<BytesMut>, Option<Bytes>) {
+        let (kcp, mut replies, _) = self.on_udp_ingress_full(buf);
+        (kcp, replies.pop())
+    }
+
+    pub fn on_udp_ingress_full(&mut self, buf: &[u8]) -> (Vec<BytesMut>, Vec<Bytes>, Option<Bytes>) {
         match self.decoder.decode(buf) {
             DecodedIngress::Ctrl {
                 kind,
@@ -715,28 +853,36 @@ impl KcpLinkShaper {
                     self.controller.observe_peer_wire_loss(loss, now);
                 }
                 self.record_remote_tx_sample(remote_tx_udp_total);
-                let reply = if kind == CTRL_KIND_HELLO {
-                    Some(build_ctrl_packet(
+                let mut replies = Vec::new();
+                if kind == CTRL_KIND_HELLO {
+                    replies.push(build_ctrl_packet(
                         CTRL_KIND_STATS,
                         self.my_rx_wire_loss_permille,
                         self.tx_udp_total,
-                    ))
-                } else {
-                    None
-                };
-                (Vec::new(), reply)
+                    ));
+                }
+                (Vec::new(), replies, None)
             }
+            DecodedIngress::FastInputBeacon => {
+                let mut replies = Vec::new();
+                if !self.replied_fast_input_beacon {
+                    self.replied_fast_input_beacon = true;
+                    replies.push(build_fast_input_beacon());
+                }
+                (Vec::new(), replies, None)
+            }
+            DecodedIngress::FastInput(pkt) => (Vec::new(), Vec::new(), Some(pkt)),
             DecodedIngress::Kcp(pkts) => {
                 // Count actual wire datagrams received (1 per UDP recv), not FEC-reconstructed copies.
                 self.rx_udp_total = self.rx_udp_total.wrapping_add(1);
-                (pkts, None)
+                (pkts, Vec::new(), None)
             }
             DecodedIngress::Ignore => {
                 // Parity packets that did not trigger recovery still arrived on the wire.
                 if buf.len() >= FEC_HEADER_LEN && buf[..4] == MAGIC_PARITY {
                     self.rx_udp_total = self.rx_udp_total.wrapping_add(1);
                 }
-                (Vec::new(), None)
+                (Vec::new(), Vec::new(), None)
             }
         }
     }
@@ -792,6 +938,9 @@ impl KcpLinkShaper {
                 self.my_rx_wire_loss_permille,
                 self.tx_udp_total,
             ));
+            if !self.decoder.peer_fast_input_capable() {
+                to_send.push(build_fast_input_beacon());
+            }
         }
 
         to_send
@@ -1024,5 +1173,43 @@ mod tests {
             (95..=105).contains(&reported),
             "expected sustained ~10% loss (95..=105 permille), got {reported}"
         );
+    }
+
+    #[test]
+    fn fast_input_seal_open_rejects_replay_and_heals_lost_relative_delta() {
+        let key = derive_fast_input_key(&[0x42; 32]);
+        let wrong_key = derive_fast_input_key(&[0x99; 32]);
+        let mut last_seq = 0u64;
+
+        let p1 = seal_fast_input(&key, 1, FastInputEvent::AbsMove { x: 120, y: 340 });
+        assert_eq!(open_fast_input(&wrong_key, &p1, &mut last_seq), None);
+        assert_eq!(last_seq, 0, "forged packet must not advance replay counter");
+
+        assert_eq!(
+            open_fast_input(&key, &p1, &mut last_seq),
+            Some(FastInputEvent::AbsMove { x: 120, y: 340 })
+        );
+        assert_eq!(last_seq, 1);
+        assert_eq!(
+            open_fast_input(&key, &p1, &mut last_seq),
+            None,
+            "replayed packet must be rejected"
+        );
+
+        // Simulate 3 relative moves where packet #2 is dropped on Wi-Fi:
+        // #2: (+5, -3) -> cum=(5, -3) [LOST]
+        // #3: (+7, +2) -> cum=(12, -1) [RECEIVED]
+        let mut tracker = RelativeDeltaTracker::default();
+        let _lost = seal_fast_input(&key, 2, FastInputEvent::RelMove { cum_x: 5, cum_y: -3 });
+        let p3 = seal_fast_input(&key, 3, FastInputEvent::RelMove { cum_x: 12, cum_y: -1 });
+        let evt = open_fast_input(&key, &p3, &mut last_seq).expect("open p3");
+        assert_eq!(evt, FastInputEvent::RelMove { cum_x: 12, cum_y: -1 });
+        assert_eq!(tracker.apply(12, -1), (12, -1));
+
+        // Tail redundancy packet repeats same cumulative delta -> zero extra movement.
+        let p4 = seal_fast_input(&key, 4, FastInputEvent::RelMove { cum_x: 12, cum_y: -1 });
+        let evt4 = open_fast_input(&key, &p4, &mut last_seq).expect("open p4");
+        assert_eq!(evt4, FastInputEvent::RelMove { cum_x: 12, cum_y: -1 });
+        assert_eq!(tracker.apply(12, -1), (0, 0));
     }
 }
