@@ -4314,17 +4314,6 @@ pub type MediaSender = mpsc::Sender<MediaData>;
 /// # Arguments
 ///
 /// * `video_callback` - The callback for video frame. Being called when a video frame is ready.
-const MAX_SKIPPED_STALE_RENDERS: usize = 6;
-
-#[inline]
-fn should_skip_stale_render(
-    queued_frames: usize,
-    skipped_renders: usize,
-    discard_queue: bool,
-) -> bool {
-    queued_frames > 0 && skipped_renders < MAX_SKIPPED_STALE_RENDERS && !discard_queue
-}
-
 pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
@@ -4352,7 +4341,6 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
-        let mut skipped_renders = 0usize;
         #[cfg(all(target_os = "android", feature = "hwcodec"))]
         let mut active_surface = None;
         loop {
@@ -4443,33 +4431,14 @@ pub fn start_video_thread<F, T>(
                                     #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
                                     let render_count = 1usize;
                                     let decode_state = (format, handler.decoder.uses_hardware_decoding());
-                                    let queued_frames =
-                                        video_queue.read().map(|q| q.len()).unwrap_or(0);
-                                    let is_discarding =
-                                        discard_queue.read().map(|d| *d).unwrap_or(false);
-                                    #[cfg(all(target_os = "android", feature = "hwcodec"))]
-                                    let allow_skip = active_surface.is_none();
-                                    #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
-                                    let allow_skip = true;
-                                    if allow_skip
-                                        && should_skip_stale_render(
-                                            queued_frames,
-                                            skipped_renders,
-                                            is_discarding,
-                                        )
-                                    {
-                                        skipped_renders += 1;
-                                    } else {
-                                        skipped_renders = 0;
-                                        for _ in 0..render_count {
-                                            video_callback(
-                                                display,
-                                                &mut handler.rgb,
-                                                handler.texture.texture,
-                                                pixelbuffer,
-                                                decode_state,
-                                            );
-                                        }
+                                    for _ in 0..render_count {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                            decode_state,
+                                        );
                                     }
 
                                     // chroma
@@ -6408,22 +6377,5 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
-    }
-
-    #[test]
-    fn test_should_skip_stale_render_bounds_skip_burst() {
-        assert!(!super::should_skip_stale_render(0, 0, false));
-        assert!(super::should_skip_stale_render(2, 0, false));
-        assert!(super::should_skip_stale_render(
-            1,
-            super::MAX_SKIPPED_STALE_RENDERS - 1,
-            false
-        ));
-        assert!(!super::should_skip_stale_render(
-            3,
-            super::MAX_SKIPPED_STALE_RENDERS,
-            false
-        ));
-        assert!(!super::should_skip_stale_render(3, 0, true));
     }
 }
