@@ -599,6 +599,7 @@ class QualityMonitor extends StatelessWidget {
                 final codecText = qualityMonitorModel.data.codecFormat ?? '-';
                 final decoding = qualityMonitorModel.data.decoding;
                 final speedText = qualityMonitorModel.data.speed ?? '-';
+                final bitrateText = qualityMonitorModel.data.bitrate;
                 final directTex = gFFI.imageModel.androidVideoTexture;
                 final directVideo = directTex != null &&
                     gFFI.ffiModel.pi.currentDisplay == 0;
@@ -655,8 +656,12 @@ class QualityMonitor extends StatelessWidget {
                               style: TextStyle(
                                   color: Colors.white54, fontSize: 10.5)),
                           Text(
-                            [codecText, if (decoding != null) decoding, speedText]
-                                .join(' · '),
+                            [
+                              codecText,
+                              if (decoding != null) decoding,
+                              if (bitrateText != null) bitrateText,
+                              speedText,
+                            ].join(' · '),
                             style: const TextStyle(
                                 color: Colors.white70, fontSize: 10.5),
                           ),
@@ -710,6 +715,7 @@ class QualityMonitor extends StatelessWidget {
                     _row("FPS", fpsText),
                     // let delay be 0 if fps is 0
                     _row("Delay", delayText, rightColor: Colors.green),
+                    _row("Bitrate", qualityMonitorModel.data.bitrate ?? '-'),
                     _row("Target Bitrate",
                         "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
                     _row("Codec", qualityMonitorModel.data.codecFormat ?? '-'),

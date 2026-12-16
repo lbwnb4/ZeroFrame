@@ -4305,6 +4305,8 @@ pub fn start_video_thread<F, T>(
 
     std::thread::spawn(move || {
         #[cfg(windows)]
+        let _high_res_timer = crate::server::portable_service::HighResTimerGuard::new();
+        #[cfg(windows)]
         sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler = None;

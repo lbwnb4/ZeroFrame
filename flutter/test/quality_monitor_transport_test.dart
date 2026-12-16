@@ -64,15 +64,17 @@ void main() {
     await tester.pump();
     expect(find.text('Hardware Decoding'), findsOneWidget);
     expect(find.text('75'), findsOneWidget);
+    expect(find.text('4.10 Mbps'), findsOneWidget);
     monitor.updateQualityStatus({'delay': '5'});
     expect(monitor.data.decoding, 'Hardware Decoding');
     monitor.updateQualityStatus({
-      'speed': '500kB/s',
+      'speed': '50kB/s',
       'received_fps': '{"0":71}',
       'hardware_decode': '{"0":false}',
     });
     await tester.pump();
     expect(find.text('Software Decoding'), findsOneWidget);
+    expect(find.text('410 kbps'), findsOneWidget);
 
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: const Offset(100, 100));

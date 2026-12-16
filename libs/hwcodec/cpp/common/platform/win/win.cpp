@@ -379,11 +379,12 @@ void NativeDevice::EndQuery() { context_->End(query_.Get()); }
 
 bool NativeDevice::Query() {
   constexpr int SPIN_ATTEMPTS = 100;
+  constexpr int YIELD_MS = 2;
   constexpr int SLEEP_INTERVAL_MS = 1;
-  constexpr int MAX_QUERY_ATTEMPTS =
-      SPIN_ATTEMPTS + DECODE_TIMEOUT_MS / SLEEP_INTERVAL_MS;
+  constexpr int MAX_SLEEP_ATTEMPTS = DECODE_TIMEOUT_MS / SLEEP_INTERVAL_MS;
   const auto start = util::now();
   int attempts = 0;
+  int sleep_attempts = 0;
   // The timeout bounds polling, not a GetData call blocked inside the driver.
   while (true) {
     BOOL bResult = FALSE;
@@ -394,13 +395,19 @@ bool NativeDevice::Query() {
     }
     if (hr == S_OK && bResult == TRUE)
       return true;
-    if (util::elapsed_ms(start) >= DECODE_TIMEOUT_MS ||
-        attempts >= MAX_QUERY_ATTEMPTS)
+    const auto elapsed = util::elapsed_ms(start);
+    if (elapsed >= DECODE_TIMEOUT_MS || sleep_attempts >= MAX_SLEEP_ATTEMPTS)
       break;
     attempts++;
-    // Keep the existing short spin for queries that complete promptly.
-    if (attempts > SPIN_ATTEMPTS)
-      Sleep(SLEEP_INTERVAL_MS);
+    // Keep the existing short spin, then yield briefly before sleeping a timer tick.
+    if (attempts > SPIN_ATTEMPTS) {
+      if (elapsed < YIELD_MS) {
+        SwitchToThread();
+      } else {
+        sleep_attempts++;
+        Sleep(SLEEP_INTERVAL_MS);
+      }
+    }
   }
   LOG_ERROR("GPU query timed out");
   return false;

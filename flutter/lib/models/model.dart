@@ -4035,6 +4035,7 @@ class CursorModel with ChangeNotifier {
 
 class QualityMonitorData {
   String? speed;
+  String? bitrate;
   String? fps;
   String? delay;
   String? targetBitrate;
@@ -4044,6 +4045,27 @@ class QualityMonitorData {
   String? decoding;
   String? chroma;
   String? packetLoss;
+}
+
+String? formatBitrateFromSpeed(String? speed) {
+  if (speed == null) return null;
+  final match = RegExp(r'^\s*([0-9]+(?:\.[0-9]+)?)\s*([kKmMgG]?)[bB]/s\s*$')
+      .firstMatch(speed);
+  if (match == null) return null;
+  final value = double.tryParse(match.group(1)!);
+  if (value == null || !value.isFinite || value < 0) return null;
+  final unit = (match.group(2) ?? '').toLowerCase();
+  final multiplier = switch (unit) {
+    'k' => 1024.0,
+    'm' => 1024.0 * 1024.0,
+    'g' => 1024.0 * 1024.0 * 1024.0,
+    _ => 1.0,
+  };
+  final kbps = value * multiplier * 8.0 / 1000.0;
+  if (kbps >= 1000.0) {
+    return '${(kbps / 1000.0).toStringAsFixed(2)} Mbps';
+  }
+  return '${kbps.round()} kbps';
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -4080,6 +4102,7 @@ class QualityMonitorModel with ChangeNotifier {
     _direct = direct;
     _streamType = streamType;
     if (direct == null) {
+      _data.bitrate = null;
       _data.decoding = null;
       _data.receivedFps = null;
       _data.mobileImageFps = null;
@@ -4104,6 +4127,7 @@ class QualityMonitorModel with ChangeNotifier {
     try {
       if (evt.containsKey('speed') && (evt['speed'] as String).isNotEmpty) {
         _data.speed = evt['speed'];
+        _data.bitrate = formatBitrateFromSpeed(_data.speed);
         final elapsed = _imageFpsClock.elapsedMilliseconds;
         if (isMobile && !isWeb && elapsed >= 750) {
           _data.mobileImageFps =
