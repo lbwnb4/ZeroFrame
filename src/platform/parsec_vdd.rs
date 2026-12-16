@@ -4,7 +4,7 @@ use std::{
     mem::{size_of, zeroed},
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
@@ -70,7 +70,8 @@ const VDD_IOCTL_REMOVE: DWORD = 0x0022_a008;
 const VDD_IOCTL_UPDATE: DWORD = 0x0022_a00c;
 const VDD_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 const VDD_ENUM_TIMEOUT: Duration = Duration::from_secs(3);
-const VDD_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+const VDD_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+const VDD_RECONNECT_RELEASE_GRACE: Duration = Duration::from_secs(5);
 const VDD_ORPHAN_RECOVERY_COOLDOWN: Duration = Duration::from_secs(20);
 const VDD_IOCTL_TIMEOUT_MS: DWORD = 1500;
 pub const MAX_EXTRA_VIRTUAL_DISPLAYS: usize = 4;
@@ -131,6 +132,7 @@ pub struct ParsecVddSession {
 }
 
 lazy_static::lazy_static! {
+    static ref GLOBAL_VDD_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
     static ref GLOBAL_VDD_SESSION: Mutex<Option<ParsecVddSession>> = Mutex::new(None);
     static ref LAST_VDD_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
     static ref LAST_ORPHAN_RECOVERY: Mutex<Option<Instant>> = Mutex::new(None);
@@ -138,6 +140,8 @@ lazy_static::lazy_static! {
     static ref EXTRA_VDD_TX: Mutex<Option<mpsc::Sender<ExtraVddCmd>>> = Mutex::new(None);
 }
 
+static GLOBAL_VDD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GLOBAL_VDD_RELEASE_GEN: AtomicU64 = AtomicU64::new(0);
 static EXTRA_VDD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 enum ExtraVddCmd {
@@ -309,19 +313,7 @@ pub fn recover_orphaned_display(
         *last = Some(Instant::now());
     }
     *LAST_VDD_FAILURE.lock().unwrap() = None;
-    match activate_global(target_width, target_height, min_hz) {
-        Ok(activated) => Ok(activated),
-        Err(first_err) => {
-            log::warn!(
-                "Direct Parsec VDD recovery failed ({first_err}); resetting Parsec VDD adapter and retrying once"
-            );
-            if !reset_parsec_vdd_adapter() {
-                return Err(first_err);
-            }
-            *LAST_VDD_FAILURE.lock().unwrap() = None;
-            activate_global(target_width, target_height, min_hz)
-        }
-    }
+    activate_global(target_width, target_height, min_hz)
 }
 
 pub fn is_display_parsec_vdd(display_idx: usize) -> bool {
@@ -558,13 +550,48 @@ pub fn is_available() -> bool {
 }
 
 pub fn is_global_active() -> bool {
-    GLOBAL_VDD_SESSION.lock().unwrap().is_some()
+    GLOBAL_VDD_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn cancel_scheduled_release() {
+    GLOBAL_VDD_RELEASE_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+fn should_execute_scheduled_release(current_gen: u64, expected_gen: u64) -> bool {
+    current_gen == expected_gen
+}
+
+fn release_global_locked() {
+    let session = GLOBAL_VDD_SESSION.lock().unwrap().take();
+    GLOBAL_VDD_ACTIVE.store(false, Ordering::Release);
+    drop(session);
+}
+
+fn activate_session_with_reset_retry(
+    target_width: u32,
+    target_height: u32,
+    min_hz: u32,
+) -> ResultType<Option<ParsecVddSession>> {
+    match ParsecVddSession::activate(target_width, target_height, min_hz) {
+        Ok(session) => Ok(session),
+        Err(first_err) => {
+            log::warn!(
+                "Parsec VDD activation failed ({first_err}); resetting Parsec VDD adapter and retrying once"
+            );
+            if !reset_parsec_vdd_adapter() {
+                return Err(first_err);
+            }
+            ParsecVddSession::activate(target_width, target_height, min_hz)
+        }
+    }
 }
 
 pub fn activate_global(target_width: u32, target_height: u32, min_hz: u32) -> ResultType<bool> {
+    cancel_scheduled_release();
     if extra_display_count() > 0 {
         return Ok(false);
     }
+    let _lifecycle = GLOBAL_VDD_LIFECYCLE_LOCK.lock().unwrap();
     if LAST_VDD_FAILURE
         .lock()
         .unwrap()
@@ -572,13 +599,13 @@ pub fn activate_global(target_width: u32, target_height: u32, min_hz: u32) -> Re
     {
         return Ok(false);
     }
-    let mut guard = GLOBAL_VDD_SESSION.lock().unwrap();
-    if guard.is_some() {
+    if GLOBAL_VDD_SESSION.lock().unwrap().is_some() {
         return Ok(false);
     }
-    match ParsecVddSession::activate(target_width, target_height, min_hz) {
+    match activate_session_with_reset_retry(target_width, target_height, min_hz) {
         Ok(Some(session)) => {
-            *guard = Some(session);
+            *GLOBAL_VDD_SESSION.lock().unwrap() = Some(session);
+            GLOBAL_VDD_ACTIVE.store(true, Ordering::Release);
             *LAST_VDD_FAILURE.lock().unwrap() = None;
             Ok(true)
         }
@@ -591,11 +618,40 @@ pub fn activate_global(target_width: u32, target_height: u32, min_hz: u32) -> Re
 }
 
 pub fn release_global() {
-    let session = GLOBAL_VDD_SESSION.lock().unwrap().take();
-    drop(session);
+    cancel_scheduled_release();
+    let _lifecycle = GLOBAL_VDD_LIFECYCLE_LOCK.lock().unwrap();
+    release_global_locked();
+}
+
+pub fn schedule_release_global() {
+    if !is_global_active() {
+        return;
+    }
+    let expected_gen = GLOBAL_VDD_RELEASE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = thread::Builder::new()
+        .name("parsec-vdd-release".to_string())
+        .spawn(move || {
+            thread::sleep(VDD_RECONNECT_RELEASE_GRACE);
+            if !should_execute_scheduled_release(
+                GLOBAL_VDD_RELEASE_GEN.load(Ordering::Acquire),
+                expected_gen,
+            ) {
+                return;
+            }
+            let _lifecycle = GLOBAL_VDD_LIFECYCLE_LOCK.lock().unwrap();
+            if should_execute_scheduled_release(
+                GLOBAL_VDD_RELEASE_GEN.load(Ordering::Acquire),
+                expected_gen,
+            ) {
+                release_global_locked();
+            }
+        });
 }
 
 pub fn check_global_physical_wake() -> bool {
+    let Ok(_lifecycle) = GLOBAL_VDD_LIFECYCLE_LOCK.try_lock() else {
+        return false;
+    };
     let should_release = {
         let mut guard = GLOBAL_VDD_SESSION.lock().unwrap();
         guard
@@ -603,7 +659,8 @@ pub fn check_global_physical_wake() -> bool {
             .is_some_and(ParsecVddSession::check_physical_monitor_woke_up)
     };
     if should_release {
-        release_global();
+        cancel_scheduled_release();
+        release_global_locked();
         true
     } else {
         false
@@ -1667,5 +1724,18 @@ mod tests {
         assert!(should_keep_headless_vdd_on_cds_failure(true, 1920, 1080));
         assert!(!should_keep_headless_vdd_on_cds_failure(false, 1920, 1080));
         assert!(!should_keep_headless_vdd_on_cds_failure(true, 640, 480));
+    }
+
+    #[test]
+    fn scheduled_release_generation_cancels_on_reconnect() {
+        assert!(should_execute_scheduled_release(4, 4));
+        assert!(!should_execute_scheduled_release(5, 4));
+        let before = GLOBAL_VDD_RELEASE_GEN.load(Ordering::Acquire);
+        cancel_scheduled_release();
+        let after = GLOBAL_VDD_RELEASE_GEN.load(Ordering::Acquire);
+        assert!(after > before);
+        assert!(!should_execute_scheduled_release(after, before));
+        assert!(VDD_FAILURE_COOLDOWN <= Duration::from_secs(10));
+        assert!(VDD_RECONNECT_RELEASE_GRACE >= Duration::from_secs(3));
     }
 }

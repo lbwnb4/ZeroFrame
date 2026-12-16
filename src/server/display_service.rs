@@ -998,6 +998,9 @@ pub fn try_get_displays_add_amyuni_headless() -> ResultType<Vec<Display>> {
 #[inline]
 #[cfg(windows)]
 pub fn try_get_displays_(add_amyuni_headless: bool) -> ResultType<Vec<Display>> {
+    if add_amyuni_headless {
+        crate::platform::parsec_vdd::cancel_scheduled_release();
+    }
     let mut displays = Display::all()?;
 
     if no_displays(&displays) && crate::platform::parsec_vdd::is_available() {

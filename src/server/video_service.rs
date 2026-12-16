@@ -839,6 +839,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         None
     };
 
+    #[cfg(windows)]
+    if vs.source.is_monitor() {
+        crate::platform::parsec_vdd::cancel_scheduled_release();
+    }
+
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
@@ -1420,7 +1425,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(windows)]
     if !last_portable_service_running && vs.source.is_monitor() {
-        crate::platform::parsec_vdd::release_global();
+        crate::platform::parsec_vdd::schedule_release_global();
     }
 
     Ok(())

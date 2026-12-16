@@ -134,6 +134,8 @@ public:
     }
 
     c_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    c_->thread_count = 1;
+    c_->thread_type = FF_THREAD_SLICE;
     hw_device_ctx_ = av_hwdevice_ctx_alloc(device_type_);
     if (!hw_device_ctx_) {
       LOG_ERROR(std::string("av_hwdevice_ctx_create failed"));

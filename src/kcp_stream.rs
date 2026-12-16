@@ -415,8 +415,10 @@ impl KcpStream {
                             Ok((size, _)) => {
                                 let (kcp_pkts, ctrl_replies, fast_pkt) =
                                     shaper.on_udp_ingress_full(&buf[..size]);
-                                if shaper.peer_fast_input_capable() {
-                                    fast_input_peer_capable.store(true, Ordering::Release);
+                                if shaper.peer_fast_input_capable()
+                                    && !fast_input_peer_capable.swap(true, Ordering::AcqRel)
+                                {
+                                    log::info!("KCP fast-input sideband active");
                                 }
                                 for reply in ctrl_replies {
                                     let _ = udp.send(&reply).await;
