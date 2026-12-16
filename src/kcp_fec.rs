@@ -148,7 +148,7 @@ pub fn build_ctrl_packet(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FastInputEvent {
-    AbsMove { x: i32, y: i32 },
+    AbsMove { x: i32, y: i32, buttons: u8 },
     RelMove { cum_x: i32, cum_y: i32 },
 }
 
@@ -194,8 +194,9 @@ pub fn build_fast_input_beacon() -> Bytes {
 pub fn seal_fast_input(key: &secretbox::Key, seq: u64, event: FastInputEvent) -> Bytes {
     let mut pt = [0u8; FAST_INPUT_PLAINTEXT_LEN];
     match event {
-        FastInputEvent::AbsMove { x, y } => {
+        FastInputEvent::AbsMove { x, y, buttons } => {
             pt[0] = FAST_INPUT_KIND_ABS_MOVE;
+            pt[1] = buttons;
             pt[2..6].copy_from_slice(&x.to_le_bytes());
             pt[6..10].copy_from_slice(&y.to_le_bytes());
         }
@@ -232,7 +233,11 @@ pub fn open_fast_input(
     let a = i32::from_le_bytes(pt[2..6].try_into().ok()?);
     let b = i32::from_le_bytes(pt[6..10].try_into().ok()?);
     let evt = match pt[0] {
-        FAST_INPUT_KIND_ABS_MOVE => FastInputEvent::AbsMove { x: a, y: b },
+        FAST_INPUT_KIND_ABS_MOVE => FastInputEvent::AbsMove {
+            x: a,
+            y: b,
+            buttons: pt[1],
+        },
         FAST_INPUT_KIND_REL_MOVE => FastInputEvent::RelMove { cum_x: a, cum_y: b },
         _ => return None,
     };
@@ -1181,13 +1186,25 @@ mod tests {
         let wrong_key = derive_fast_input_key(&[0x99; 32]);
         let mut last_seq = 0u64;
 
-        let p1 = seal_fast_input(&key, 1, FastInputEvent::AbsMove { x: 120, y: 340 });
+        let p1 = seal_fast_input(
+            &key,
+            1,
+            FastInputEvent::AbsMove {
+                x: 120,
+                y: 340,
+                buttons: 1,
+            },
+        );
         assert_eq!(open_fast_input(&wrong_key, &p1, &mut last_seq), None);
         assert_eq!(last_seq, 0, "forged packet must not advance replay counter");
 
         assert_eq!(
             open_fast_input(&key, &p1, &mut last_seq),
-            Some(FastInputEvent::AbsMove { x: 120, y: 340 })
+            Some(FastInputEvent::AbsMove {
+                x: 120,
+                y: 340,
+                buttons: 1,
+            })
         );
         assert_eq!(last_seq, 1);
         assert_eq!(

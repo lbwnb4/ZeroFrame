@@ -1071,7 +1071,9 @@ impl Connection {
                     let mut latest_abs = None;
                     let mut latest_rel = None;
                     let mut record = |evt: crate::kcp_fec::FastInputEvent| match evt {
-                        crate::kcp_fec::FastInputEvent::AbsMove { x, y } => latest_abs = Some((x, y)),
+                        crate::kcp_fec::FastInputEvent::AbsMove { x, y, buttons } => {
+                            latest_abs = Some((x, y, buttons))
+                        }
                         crate::kcp_fec::FastInputEvent::RelMove { cum_x, cum_y } => {
                             latest_rel = Some((cum_x, cum_y))
                         }
@@ -1085,9 +1087,9 @@ impl Connection {
                     if conn.authorized && conn.port_forward_socket.is_none() {
                         last_recv_time = Instant::now();
                         conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
-                        if let Some((x, y)) = latest_abs {
+                        if let Some((x, y, buttons)) = latest_abs {
                             conn.dispatch_mouse_event(MouseEvent {
-                                mask: crate::input::MOUSE_TYPE_MOVE,
+                                mask: ((buttons as i32) << 3) | crate::input::MOUSE_TYPE_MOVE,
                                 x,
                                 y,
                                 ..Default::default()
@@ -1402,8 +1404,10 @@ impl Connection {
             match next_item {
                 Ok(v) => match v {
                     MessageInput::Mouse(mut mouse_input) => {
+                        let first_mask = mouse_input.msg.mask;
+                        let first_type = first_mask & crate::input::MOUSE_TYPE_MASK;
                         if mouse_input.msg.modifiers.is_empty()
-                            && mouse_input.msg.mask == crate::input::MOUSE_TYPE_MOVE
+                            && first_type == crate::input::MOUSE_TYPE_MOVE
                         {
                             loop {
                                 match receiver.try_recv() {
@@ -1412,8 +1416,7 @@ impl Connection {
                                             && next_mouse.simulate == mouse_input.simulate
                                             && next_mouse.show_cursor == mouse_input.show_cursor
                                             && next_mouse.msg.modifiers.is_empty()
-                                            && next_mouse.msg.mask
-                                                == crate::input::MOUSE_TYPE_MOVE =>
+                                            && next_mouse.msg.mask == first_mask =>
                                     {
                                         mouse_input = next_mouse;
                                     }
@@ -1425,7 +1428,7 @@ impl Connection {
                                 }
                             }
                         } else if mouse_input.msg.modifiers.is_empty()
-                            && mouse_input.msg.mask == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                            && first_mask == crate::input::MOUSE_TYPE_MOVE_RELATIVE
                         {
                             let mut sum_x = mouse_input.msg.x;
                             let mut sum_y = mouse_input.msg.y;
@@ -6937,6 +6940,20 @@ fn buffer_pending_cm_message(pending_to_cm: &mut Vec<ipc::Data>, data: ipc::Data
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn record_replay_cm_message(pending_to_cm: &mut Vec<ipc::Data>, data: &ipc::Data) {
+    match data {
+        ipc::Data::Login { .. } | ipc::Data::SwitchPermission { .. } => {
+            buffer_pending_cm_message(pending_to_cm, data.clone());
+        }
+        #[cfg(target_os = "windows")]
+        ipc::Data::ClipboardFileEnabled(_) => {
+            buffer_pending_cm_message(pending_to_cm, data.clone());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
 async fn start_ipc(
@@ -6947,36 +6964,151 @@ async fn start_ipc(
     use hbb_common::anyhow::anyhow;
 
     let mut pending_to_cm: Vec<ipc::Data> = Vec::new();
-    let mut stream = None;
     if !spawn_cm_window {
-        // Attach quietly to the main window's embedded CM IPC without spawning
-        // a separate `--cm` popup window. If the main window opens mid-session,
-        // connect and replay the buffered Login event immediately.
+        // Attach quietly to the main window's embedded CM IPC (`_cm`) without spawning
+        // a separate `--cm` popup window. If `_cm` is not yet listening (e.g., during an
+        // in-session update where `--server` and `--tray` come up before the GUI window),
+        // fall back to `_cm_bg` and automatically promote to `_cm` as soon as it opens,
+        // replaying Login and permission state so the controlled banner always appears.
         loop {
-            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-                stream = Some(s);
-                break;
-            }
-            #[cfg(windows)]
-            if let Ok(s) =
-                crate::ipc::connect(1000, crate::ui_cm_interface::BG_CM_IPC_POSTFIX).await
-            {
-                stream = Some(s);
-                break;
-            }
-            tokio::select! {
-                msg = rx_to_cm.recv() => {
-                    match msg {
-                        Some(data) => {
-                            buffer_pending_cm_message(&mut pending_to_cm, data);
+            let mut stream = None;
+            let mut attached_to_bg = false;
+            loop {
+                if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+                    stream = Some(s);
+                    break;
+                }
+                #[cfg(windows)]
+                if let Ok(s) =
+                    crate::ipc::connect(1000, crate::ui_cm_interface::BG_CM_IPC_POSTFIX).await
+                {
+                    stream = Some(s);
+                    attached_to_bg = true;
+                    break;
+                }
+                tokio::select! {
+                    msg = rx_to_cm.recv() => {
+                        match msg {
+                            Some(data) => {
+                                buffer_pending_cm_message(&mut pending_to_cm, data);
+                            }
+                            None => return Ok(()),
                         }
-                        None => return Ok(()),
+                    }
+                    _ = sleep(1.5) => {}
+                }
+            }
+            let Some(mut stream) = stream else {
+                continue;
+            };
+            let mut replay_ok = true;
+            for data in &pending_to_cm {
+                if stream.send(data).await.is_err() {
+                    replay_ok = false;
+                    break;
+                }
+            }
+            if !replay_ok {
+                sleep(0.5).await;
+                continue;
+            }
+            let mut upgrade_interval = crate::rustdesk_interval(time::interval_at(
+                Instant::now() + Duration::from_millis(1500),
+                Duration::from_millis(1500),
+            ));
+            loop {
+                tokio::select! {
+                    res = stream.next() => {
+                        match res {
+                            Err(_) | Ok(None) => {
+                                break;
+                            }
+                            Ok(Some(data)) => {
+                                match data {
+                                    ipc::Data::ClickTime(_) => {
+                                        let ct = CLICK_TIME.load(Ordering::SeqCst);
+                                        let data = ipc::Data::ClickTime(ct);
+                                        if stream.send(&data).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    ipc::Data::FileBlockFromCM { id, file_num, data: _, compressed, conn_id } => {
+                                        let Ok(raw_data) = stream.next_raw().await else {
+                                            break;
+                                        };
+                                        if tx_from_cm.send(ipc::Data::FileBlockFromCM {
+                                            id,
+                                            file_num,
+                                            data: raw_data.into(),
+                                            compressed,
+                                            conn_id,
+                                        }).is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                    _ => {
+                                        if tx_from_cm.send(data).is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    res = rx_to_cm.recv() => {
+                        match res {
+                            Some(data) => {
+                                record_replay_cm_message(&mut pending_to_cm, &data);
+                                let send_res = if let Data::FS(ipc::FS::WriteBlock {
+                                    id,
+                                    file_num,
+                                    data,
+                                    compressed,
+                                }) = data
+                                {
+                                    match stream.send(&Data::FS(ipc::FS::WriteBlock {
+                                        id,
+                                        file_num,
+                                        data: Bytes::new(),
+                                        compressed,
+                                    })).await {
+                                        Ok(()) => stream.send_raw(data).await,
+                                        Err(e) => Err(e),
+                                    }
+                                } else {
+                                    stream.send(&data).await
+                                };
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                            None => return Ok(()),
+                        }
+                    }
+                    _ = upgrade_interval.tick(), if attached_to_bg => {
+                        if let Ok(main_stream) = crate::ipc::connect(200, "_cm").await {
+                            stream = main_stream;
+                            attached_to_bg = false;
+                            let mut ok = true;
+                            for data in &pending_to_cm {
+                                if stream.send(data).await.is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                        }
                     }
                 }
-                _ = sleep(1.5) => {}
             }
+            sleep(0.5).await;
         }
-    } else {
+    }
+
+    let mut stream = None;
+    {
         loop {
             if !crate::platform::is_prelogin() {
                 break;

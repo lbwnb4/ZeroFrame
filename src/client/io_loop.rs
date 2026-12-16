@@ -128,7 +128,7 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     pending_ui: VecDeque<Data>,
-    fast_input_last_abs: Option<(i32, i32)>,
+    fast_input_last_abs: Option<(i32, i32, i32)>,
     fast_input_rel_cum: (i32, i32),
     #[cfg(target_os = "android")]
     android_clip_file: crate::client::android_clip_file::AndroidClipFileReceiver,
@@ -968,18 +968,18 @@ impl<T: InvokeUiSession> Remote<T> {
         if !me.modifiers.is_empty() {
             return Data::Message(msg);
         }
-        let kind = me.mask;
+        let mask = me.mask;
+        let kind = mask & crate::input::MOUSE_TYPE_MASK;
         if kind == crate::input::MOUSE_TYPE_MOVE {
             loop {
                 match self.receiver.try_recv() {
                     Ok(Data::Message(next_msg)) => {
-                        let is_pure_abs = matches!(
+                        let same_abs_move = matches!(
                             next_msg.union.as_ref(),
                             Some(message::Union::MouseEvent(next_me))
-                                if next_me.mask == crate::input::MOUSE_TYPE_MOVE
-                                    && next_me.modifiers.is_empty()
+                                if next_me.mask == mask && next_me.modifiers.is_empty()
                         );
-                        if is_pure_abs {
+                        if same_abs_move {
                             msg = next_msg;
                         } else {
                             self.pending_ui.push_back(Data::Message(next_msg));
@@ -993,7 +993,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     Err(_) => break,
                 }
             }
-        } else if kind == crate::input::MOUSE_TYPE_MOVE_RELATIVE {
+        } else if mask == crate::input::MOUSE_TYPE_MOVE_RELATIVE {
             let mut sum_x = me.x;
             let mut sum_y = me.y;
             loop {
@@ -1141,13 +1141,17 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => {}
                     },
                     Some(message::Union::MouseEvent(me)) if self.is_connected => {
+                        let evt_type = me.mask & crate::input::MOUSE_TYPE_MASK;
                         if let Some(kcp) = kcp.filter(|k| k.fast_input_ready()) {
-                            if me.modifiers.is_empty() && me.mask == crate::input::MOUSE_TYPE_MOVE {
+                            if me.modifiers.is_empty() && evt_type == crate::input::MOUSE_TYPE_MOVE
+                            {
+                                let buttons = ((me.mask >> 3) & 0xFF) as u8;
                                 if kcp.try_send_fast_input(crate::kcp_fec::FastInputEvent::AbsMove {
                                     x: me.x,
                                     y: me.y,
+                                    buttons,
                                 }) {
-                                    self.fast_input_last_abs = Some((me.x, me.y));
+                                    self.fast_input_last_abs = Some((me.x, me.y, me.mask));
                                     return true;
                                 }
                             } else if me.modifiers.is_empty()
@@ -1163,17 +1167,17 @@ impl<T: InvokeUiSession> Remote<T> {
                                     return true;
                                 }
                             } else if matches!(
-                                me.mask & crate::input::MOUSE_TYPE_MASK,
+                                evt_type,
                                 crate::input::MOUSE_TYPE_DOWN
                                     | crate::input::MOUSE_TYPE_UP
                                     | crate::input::MOUSE_TYPE_WHEEL
                             ) {
-                                // Ensure clicks/wheel land on the exact latest cursor position even if the
-                                // preceding UDP fast-input move packet was dropped on a lossy link.
-                                if let Some((lx, ly)) = self.fast_input_last_abs.take() {
+                                // Ensure clicks/drag releases/wheel land on the exact latest cursor position even
+                                // if the preceding UDP fast-input move packet was dropped on a lossy link.
+                                if let Some((lx, ly, lmask)) = self.fast_input_last_abs.take() {
                                     let mut sync_msg = Message::new();
                                     sync_msg.set_mouse_event(MouseEvent {
-                                        mask: crate::input::MOUSE_TYPE_MOVE,
+                                        mask: lmask,
                                         x: lx,
                                         y: ly,
                                         ..Default::default()
@@ -1181,7 +1185,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     allow_err!(peer.send(&sync_msg).await);
                                 }
                             }
-                        } else if me.mask == crate::input::MOUSE_TYPE_MOVE {
+                        } else if evt_type == crate::input::MOUSE_TYPE_MOVE {
                             self.fast_input_last_abs = None;
                         }
                     }

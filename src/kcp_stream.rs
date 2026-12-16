@@ -607,12 +607,23 @@ mod tests {
         .await;
         assert!(ready.is_ok(), "fast input beacon should negotiate capability");
 
-        assert!(client_kcp.try_send_fast_input(FastInputEvent::AbsMove { x: 640, y: 360 }));
+        assert!(client_kcp.try_send_fast_input(FastInputEvent::AbsMove {
+            x: 640,
+            y: 360,
+            buttons: 1,
+        }));
         let got = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
             .await
             .expect("recv abs move")
             .expect("event");
-        assert_eq!(got, FastInputEvent::AbsMove { x: 640, y: 360 });
+        assert_eq!(
+            got,
+            FastInputEvent::AbsMove {
+                x: 640,
+                y: 360,
+                buttons: 1,
+            }
+        );
 
         assert!(client_kcp.try_send_fast_input(FastInputEvent::RelMove { cum_x: 15, cum_y: -8 }));
         let got_rel = tokio::time::timeout(Duration::from_secs(2), server_rx.recv())
