@@ -1755,14 +1755,14 @@ impl<T: InvokeUiSession> Remote<T> {
         });
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
         let custom_fps = custom_fps.lock().unwrap().clone();
-        let manual_fps = crate::connection_policy::LAN_OR_RELAY && custom_fps.is_some();
-        let default_fps = if crate::connection_policy::LAN_OR_RELAY {
+        let lan_or_relay = crate::connection_policy::LAN_OR_RELAY;
+        let default_fps = if lan_or_relay {
             crate::client::default_auto_fps() as usize
         } else {
             30
         };
         let mut custom_fps = custom_fps.unwrap_or(default_fps);
-        let max_fps = if crate::connection_policy::LAN_OR_RELAY { 240 } else { 120 };
+        let max_fps = if lan_or_relay { 240 } else { 120 };
         if !(5..=max_fps).contains(&custom_fps) {
             custom_fps = default_fps;
         }
@@ -1783,14 +1783,12 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(min_decode_fps) = min_decode_fps else {
             return;
         };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
+        let limited_fps = compute_limited_fps(direct, min_decode_fps, custom_fps);
+        let recovery_fps = if lan_or_relay {
+            custom_fps.min(min_decode_fps)
         } else {
-            min_decode_fps * 4 / 5 // 30 got 24
+            limited_fps
         };
-        if limited_fps > custom_fps {
-            limited_fps = custom_fps;
-        }
         let last_auto_fps = self.last_auto_fps;
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
@@ -1802,13 +1800,17 @@ impl<T: InvokeUiSession> Remote<T> {
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            let backlog_threshold = if lan_or_relay { 2 } else { 1 };
+            if len > backlog_threshold && last_auto_fps > limited_fps
+                || len > std::cmp::max(backlog_threshold, decode_fps / 2)
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
             if len <= 1 {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                let step_margin = if lan_or_relay { 1 } else { 3 };
+                if ctl.idle_counter > 3 && last_auto_fps + step_margin <= recovery_fps {
                     return Some(true);
                 }
             }
@@ -1820,17 +1822,15 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        // A decode speed estimate alone is insufficient to override a manually
-        // selected target. Reduce it only when frames actually start to queue up.
-        if (last_auto_fps.is_none() && !manual_fps) || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
-            }
-            if auto_fps < 1 {
-                auto_fps = 1;
-            }
+        if let Some(auto_fps) = compute_next_auto_fps(
+            lan_or_relay,
+            last_auto_fps,
+            should_decrease,
+            should_increase,
+            limited_fps,
+            recovery_fps,
+            max_queue_len,
+        ) {
             if Some(auto_fps) != last_auto_fps {
                 let mut misc = Misc::new();
                 misc.set_option(OptionMessage {
@@ -3578,5 +3578,76 @@ mod kept_cursor_tests {
         let mut bomb = compressed(4, 4);
         bomb.colors = hbb_common::compress::compress(&vec![0u8; 1 << 20]).into();
         assert!(kept_cursor_rgba(bomb).is_err(), "more pixels than its size");
+    }
+}
+
+fn compute_limited_fps(direct: bool, min_decode_fps: usize, custom_fps: usize) -> usize {
+    let limited = if direct {
+        min_decode_fps * 9 / 10 // 30 got 27
+    } else {
+        min_decode_fps * 4 / 5 // 30 got 24
+    };
+    limited.min(custom_fps)
+}
+
+fn compute_next_auto_fps(
+    lan_or_relay: bool,
+    last_auto_fps: Option<usize>,
+    should_decrease: bool,
+    should_increase: bool,
+    limited_fps: usize,
+    recovery_fps: usize,
+    max_queue_len: usize,
+) -> Option<usize> {
+    let auto_fps = if should_decrease {
+        if limited_fps < max_queue_len {
+            limited_fps / 2
+        } else {
+            limited_fps
+        }
+    } else if should_increase {
+        if lan_or_relay {
+            recovery_fps
+        } else {
+            limited_fps
+        }
+    } else if !lan_or_relay && last_auto_fps.is_none() {
+        limited_fps
+    } else {
+        return None;
+    };
+    Some(auto_fps.max(1))
+}
+
+#[cfg(test)]
+mod fps_control_tests {
+    use super::*;
+
+    #[test]
+    fn lan_or_relay_does_not_proactively_throttle_without_queue_backlog() {
+        let limited = compute_limited_fps(true, 60, 60);
+        assert_eq!(limited, 54);
+        assert_eq!(
+            compute_next_auto_fps(true, None, false, false, limited, 60, 0),
+            None
+        );
+        assert_eq!(
+            compute_next_auto_fps(false, None, false, false, limited, limited, 0),
+            Some(54)
+        );
+    }
+
+    #[test]
+    fn lan_or_relay_throttles_on_backlog_and_recovers_full_target_fps() {
+        let limited = compute_limited_fps(true, 50, 60);
+        assert_eq!(limited, 45);
+        assert_eq!(
+            compute_next_auto_fps(true, None, true, false, limited, 50, 4),
+            Some(45)
+        );
+        assert_eq!(
+            compute_next_auto_fps(true, Some(45), false, true, 54, 60, 0),
+            Some(60)
+        );
     }
 }

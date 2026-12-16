@@ -4368,6 +4368,7 @@ pub fn start_video_thread<F, T>(
                                 }
                             }
                             let result = handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma);
+                            let decode_elapsed = start.elapsed();
                             #[cfg(all(target_os = "android", feature = "hwcodec"))]
                             {
                                 let surface = handler.decoder.android_surface_texture_id();
@@ -4421,7 +4422,7 @@ pub fn start_video_thread<F, T>(
                                         &mut skip_beginning,
                                         &fps,
                                         format_changed,
-                                        start.elapsed(),
+                                        decode_elapsed,
                                         &mut count,
                                         &mut duration,
                                     );
