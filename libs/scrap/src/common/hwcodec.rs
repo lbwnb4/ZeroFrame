@@ -907,7 +907,7 @@ impl HwCodecConfig {
                     log::info!("try load cached hwcodec config");
                     let c = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
                     let c: HwCodecConfig = serde_json::from_str(&c.config).unwrap_or_default();
-                    let new_signature = hwcodec::common::get_gpu_signature();
+                    let new_signature = current_hwcodec_signature();
                     if c.signature == new_signature {
                         log::debug!("load cached hwcodec config: {c:?}");
                         *CONFIG.lock().unwrap() = Some(c.clone());
@@ -1007,10 +1007,23 @@ pub fn check_available_hwcodec() -> String {
         vram_encode: vram.0,
         #[cfg(feature = "vram")]
         vram_decode: vram.1,
-        signature: hwcodec::common::get_gpu_signature(),
+        signature: current_hwcodec_signature(),
     };
     log::debug!("{c:?}");
     serde_json::to_string(&c).unwrap_or_default()
+}
+
+fn current_hwcodec_signature() -> u64 {
+    let base = hwcodec::common::get_gpu_signature();
+    #[cfg(windows)]
+    {
+        // Re-probe cached Windows configs once to pick up Media Foundation MFT fallback.
+        base ^ 0x4d46_5f56_3100_0001
+    }
+    #[cfg(not(windows))]
+    {
+        base
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1059,4 +1072,58 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(f);
     });
+}
+
+#[cfg(all(test, windows))]
+mod win_mf_tests {
+    use super::*;
+    use hwcodec::ffmpeg_ram::encode::{EncodeContext, Encoder};
+    use hwcodec::ffmpeg_ram::ffmpeg_linesize_offset_length;
+
+    #[test]
+    #[ignore]
+    fn test_win_mf_hardware_encoder() {
+        for name in ["h264_mf", "hevc_mf"] {
+            let ctx = EncodeContext {
+                name: name.to_owned(),
+                mc_name: None,
+                width: 1280,
+                height: 720,
+                pixfmt: AVPixelFormat::AV_PIX_FMT_NV12,
+                align: 0,
+                fps: 30,
+                gop: 300,
+                rc: RateControl::RC_CBR,
+                quality: Quality::Quality_Default,
+                kbs: 2000,
+                q: -1,
+                thread_count: 1,
+            };
+            let (_, _, len) = ffmpeg_linesize_offset_length(
+                ctx.pixfmt,
+                ctx.width as _,
+                ctx.height as _,
+                ctx.align as _,
+            )
+            .expect("linesize");
+            let yuv = vec![128u8; len as usize];
+            let mut enc = Encoder::new(ctx).expect(&format!("create {name}"));
+            let (len1, key1) = {
+                let frames1 = enc.encode(&yuv, 0).expect(&format!("encode frame 1 {name}"));
+                assert_eq!(frames1.len(), 1, "{name} frame 1 count");
+                assert_eq!(frames1[0].key, 1, "{name} frame 1 key");
+                assert!(!frames1[0].data.is_empty(), "{} frame 1 bytes", name);
+                (frames1[0].data.len(), frames1[0].key)
+            };
+            assert!(enc.set_bitrate(4000).is_ok(), "{} set_bitrate", name);
+            let frames2 = enc.encode(&yuv, 33).expect(&format!("encode frame 2 {name}"));
+            assert_eq!(frames2.len(), 1, "{} frame 2 count", name);
+            assert!(!frames2[0].data.is_empty(), "{} frame 2 bytes", name);
+            println!(
+                "{name}: frame1={len1}B key={key1} frame2={}B key={}",
+                frames2[0].data.len(),
+                frames2[0].key
+            );
+        }
+    }
 }

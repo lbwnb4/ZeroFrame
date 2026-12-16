@@ -90,9 +90,14 @@ _exit:
   return ret;
 }
 
-namespace {
 typedef void (*RamEncodeCallback)(const uint8_t *data, int len, int64_t pts,
                                   int key, const void *obj);
+
+#ifdef _WIN32
+#include "mf_encode.h"
+#endif
+
+namespace {
 
 class FFmpegRamEncoder {
 public:
@@ -121,6 +126,9 @@ public:
   AVPixelFormat hw_pixfmt_ = AV_PIX_FMT_NONE;
   AVBufferRef *hw_device_ctx_ = NULL;
   AVFrame *hw_frame_ = NULL;
+#ifdef _WIN32
+  WinMfEncoder *mf_ = NULL;
+#endif
 
   FFmpegRamEncoder(const char *name, const char *mc_name, int width, int height,
                    int pixfmt, int align, int fps, int gop, int rc, int quality,
@@ -155,6 +163,18 @@ public:
   ~FFmpegRamEncoder() {}
 
   bool init(int *linesize, int *offset, int *length) {
+#ifdef _WIN32
+    if (name_ == "h264_mf" || name_ == "hevc_mf") {
+      mf_ = new WinMfEncoder(name_, width_, height_, (int)pixfmt_, align_, fps_,
+                             gop_, kbs_, callback_);
+      if (!mf_->init(linesize, offset, length)) {
+        delete mf_;
+        mf_ = NULL;
+        return false;
+      }
+      return true;
+    }
+#endif
     const AVCodec *codec = NULL;
 
     int ret;
@@ -268,6 +288,11 @@ public:
   }
 
   int encode(const uint8_t *data, int length, const void *obj, uint64_t ms) {
+#ifdef _WIN32
+    if (mf_) {
+      return mf_->encode(data, length, obj, ms);
+    }
+#endif
     int ret;
 
     if ((ret = av_frame_make_writable(frame_)) != 0) {
@@ -291,6 +316,12 @@ public:
   }
 
   void free_encoder() {
+#ifdef _WIN32
+    if (mf_) {
+      delete mf_;
+      mf_ = NULL;
+    }
+#endif
     if (pkt_)
       av_packet_free(&pkt_);
     if (frame_)
@@ -304,6 +335,11 @@ public:
   }
 
   int set_bitrate(int kbs) {
+#ifdef _WIN32
+    if (mf_) {
+      return mf_->set_bitrate(kbs);
+    }
+#endif
     return util_encode::change_bit_rate(c_, name_, kbs) ? 0 : -1;
   }
 

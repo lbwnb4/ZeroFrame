@@ -245,6 +245,24 @@ impl Encoder {
                     ..Default::default()
                 });
             }
+            #[cfg(windows)]
+            {
+                // Fallback to Windows Media Foundation hardware MFTs (e.g. legacy
+                // Intel UHD 630 drivers where oneVPL/QSV fails). Skipped when a
+                // vendor encoder already passed for the same format.
+                codecs.push(CodecInfo {
+                    name: "h264_mf".to_owned(),
+                    format: H264,
+                    priority: Priority::Good as _,
+                    ..Default::default()
+                });
+                codecs.push(CodecInfo {
+                    name: "hevc_mf".to_owned(),
+                    format: H265,
+                    priority: Priority::Good as _,
+                    ..Default::default()
+                });
+            }
             #[cfg(target_os = "linux")]
             {
                 codecs.push(CodecInfo {

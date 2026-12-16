@@ -763,6 +763,8 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut frame_controller = VideoFrameController::new(display_idx);
     #[cfg(windows)]
     let _high_res_timer = crate::portable_service::HighResTimerGuard::new();
+    #[cfg(windows)]
+    boost_video_thread_scheduling();
 
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
@@ -1714,8 +1716,8 @@ fn handle_one_frame(
     height: usize,
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     sp.snapshot(|sps| {
-        // so that new sub and old sub share the same encoder after switch
-        if sps.has_subscribes() {
+        // A freshly created encoder is about to emit a keyframe, so new subscribers can join directly.
+        if sps.has_subscribes() && !*first_frame {
             log::info!("switch due to new subscriber");
             bail!("SWITCH");
         }
@@ -2003,6 +2005,47 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
         .send((hbb_common::tokio::time::Instant::now(), Arc::new(msg_out)))
     {
         log::error!("Failed to send screenshot, {}", e);
+    }
+}
+
+#[cfg(windows)]
+fn boost_video_thread_scheduling() {
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        fn SetProcessInformation(
+            process: isize,
+            info_class: i32,
+            info: *const std::ffi::c_void,
+            info_size: u32,
+        ) -> i32;
+    }
+
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            &state as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
 }
 
