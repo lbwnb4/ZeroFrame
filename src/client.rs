@@ -4318,7 +4318,7 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
+    video_queue: Arc<RwLock<ArrayQueue<(std::time::Instant, VideoFrame)>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
@@ -4343,21 +4343,22 @@ pub fn start_video_thread<F, T>(
         let mut skip_beginning = 0;
         #[cfg(all(target_os = "android", feature = "hwcodec"))]
         let mut active_surface = None;
+        let mut skipped_renders = 0usize;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let vf = match data {
+                        let (queue_wait, vf) = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
-                                *vf
+                                (None, *vf)
                             }
                             MediaData::VideoQueue => {
-                                if let Some(vf) = video_queue.read().unwrap().pop() {
+                                if let Some((enqueued_at, vf)) = video_queue.read().unwrap().pop() {
                                     if discard_queue.read().unwrap().clone() {
                                         continue;
                                     }
-                                    vf
+                                    (Some(enqueued_at.elapsed()), vf)
                                 } else {
                                     continue;
                                 }
@@ -4431,14 +4432,33 @@ pub fn start_video_thread<F, T>(
                                     #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
                                     let render_count = 1usize;
                                     let decode_state = (format, handler.decoder.uses_hardware_decoding());
-                                    for _ in 0..render_count {
-                                        video_callback(
-                                            display,
-                                            &mut handler.rgb,
-                                            handler.texture.texture,
-                                            pixelbuffer,
-                                            decode_state,
-                                        );
+                                    #[cfg(all(target_os = "android", feature = "hwcodec"))]
+                                    let allow_skip = queue_wait.is_some() && active_surface.is_none();
+                                    #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
+                                    let allow_skip = queue_wait.is_some();
+                                    let skip_render = if allow_skip {
+                                        let queued = video_queue.read().unwrap().len();
+                                        should_skip_stale_render(
+                                            queued,
+                                            queue_wait.unwrap_or(Duration::ZERO),
+                                            skipped_renders,
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if skip_render {
+                                        skipped_renders += 1;
+                                    } else {
+                                        skipped_renders = 0;
+                                        for _ in 0..render_count {
+                                            video_callback(
+                                                display,
+                                                &mut handler.rgb,
+                                                handler.texture.texture,
+                                                pixelbuffer,
+                                                decode_state,
+                                            );
+                                        }
                                     }
 
                                     // chroma
@@ -4547,6 +4567,17 @@ pub fn start_audio_thread() -> MediaSender {
         log::info!("Audio decoder loop exits");
     });
     audio_sender
+}
+
+const STALE_RENDER_QUEUE_THRESHOLD: usize = 3;
+const STALE_RENDER_MIN_AGE: Duration = Duration::from_millis(60);
+const MAX_CONSECUTIVE_SKIPPED_RENDERS: usize = 3;
+
+#[inline]
+fn should_skip_stale_render(queued: usize, queue_wait: Duration, skipped_in_a_row: usize) -> bool {
+    queued >= STALE_RENDER_QUEUE_THRESHOLD
+        && queue_wait >= STALE_RENDER_MIN_AGE
+        && skipped_in_a_row < MAX_CONSECUTIVE_SKIPPED_RENDERS
 }
 
 #[inline]
@@ -6377,5 +6408,24 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[test]
+    fn stale_render_ignores_fresh_kcp_bursts_and_drains_aged_backlog() {
+        // Fresh KCP retransmit bursts (3-5 frames arriving together, queue_wait < 60ms)
+        // must never skip rendering so FPS stays full under Wi-Fi packet loss.
+        assert!(!should_skip_stale_render(4, Duration::from_millis(2), 0));
+        assert!(!should_skip_stale_render(6, Duration::from_millis(25), 0));
+        assert!(!should_skip_stale_render(2, Duration::from_millis(120), 0));
+
+        // Aged backlog (>= 3 queued AND frame waited >= 60ms) skips redundant renders
+        // to eliminate 100-1000ms queue lag, capped at MAX_CONSECUTIVE_SKIPPED_RENDERS.
+        assert!(should_skip_stale_render(3, Duration::from_millis(60), 0));
+        assert!(should_skip_stale_render(8, Duration::from_millis(150), 2));
+        assert!(!should_skip_stale_render(
+            8,
+            Duration::from_millis(150),
+            MAX_CONSECUTIVE_SKIPPED_RENDERS
+        ));
     }
 }

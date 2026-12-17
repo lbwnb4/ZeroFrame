@@ -97,6 +97,7 @@ public:
 
 private:
   std::vector<ComPtr<ID3D11Texture2D>> texture_;
+  std::vector<ComPtr<ID3D11RenderTargetView>> rtv_;
 };
 
 class Adapter {

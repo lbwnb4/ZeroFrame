@@ -42,10 +42,20 @@ const FEC_MIN_SHARDS: u8 = 2;
 const FEC_MAX_SHARDS: u8 = 12;
 const FEC_LIGHT_SHARDS: u8 = 6; // ~16.7% parity
 const FEC_MEDIUM_SHARDS: u8 = 5; // 20% parity
+const FEC_HIGH_SHARDS: u8 = 4; // 25% parity under >=7% heavy loss
 const FEC_PARTIAL_FLUSH_DELAY: Duration = Duration::from_millis(3);
 const FEC_MAX_DECODE_GROUPS: usize = 48;
 const FEC_CTRL_INTERVAL: Duration = Duration::from_secs(1);
 const FEC_CLEAN_DECAY_SECS: u32 = 10;
+
+// Small KCP DATA packets (KeyEvent, MouseDown/Up, TestDelay) on low-rate/non-FEC
+// streams have no following packets to trigger KCP fast-retransmit when lost on Wi-Fi.
+// Sending 1-2 spaced duplicate UDP copies (deduplicated natively by KCP sn) avoids
+// 100-1000ms RTO head-of-line stalls with negligible bandwidth overhead.
+const SMALL_INPUT_DUP_MAX_BYTES: usize = 300;
+const SMALL_INPUT_DUP_DELAY_1: Duration = Duration::from_millis(4);
+const SMALL_INPUT_DUP_DELAY_2: Duration = Duration::from_millis(10);
+const SMALL_INPUT_DUP_MAX_QUEUE: usize = 32;
 
 const NO_LOSS_SENTINEL: u32 = u32::MAX;
 
@@ -603,6 +613,9 @@ impl AdaptiveFecController {
             } else {
                 0
             }
+        } else if wire_loss_permille >= 70 {
+            self.clean_windows = 0;
+            FEC_HIGH_SHARDS
         } else if wire_loss_permille >= 40 {
             self.clean_windows = 0;
             FEC_MEDIUM_SHARDS
@@ -731,6 +744,7 @@ pub struct KcpLinkShaper {
     pub decoder: FecDecoder,
     pub controller: AdaptiveFecController,
     pub pacer: BurstPacer,
+    dup_queue: VecDeque<(Instant, Bytes)>,
     tx_udp_total: u32,
     rx_udp_total: u32,
     rx_wire_samples: VecDeque<(u32, u32)>,
@@ -748,6 +762,7 @@ impl Default for KcpLinkShaper {
             decoder: FecDecoder::default(),
             controller: AdaptiveFecController::default(),
             pacer: BurstPacer::default(),
+            dup_queue: VecDeque::with_capacity(SMALL_INPUT_DUP_MAX_QUEUE),
             tx_udp_total: 0,
             rx_udp_total: 0,
             rx_wire_samples: VecDeque::with_capacity(6),
@@ -821,15 +836,52 @@ impl KcpLinkShaper {
         }
     }
 
+    fn schedule_small_input_dups(&mut self, pkt: Bytes, now: Instant) {
+        let high_loss = self
+            .my_rx_wire_loss_permille
+            .unwrap_or(0)
+            .max(
+                self.controller
+                    .peer_reported_wire_loss_permille
+                    .filter(|(_, at)| now.saturating_duration_since(*at) <= Duration::from_secs(3))
+                    .map(|(l, _)| l)
+                    .unwrap_or(0),
+            )
+            >= 30;
+        let delays: &[Duration] = if high_loss {
+            &[SMALL_INPUT_DUP_DELAY_1, SMALL_INPUT_DUP_DELAY_2]
+        } else {
+            &[SMALL_INPUT_DUP_DELAY_1]
+        };
+        for &delay in delays {
+            while self.dup_queue.len() >= SMALL_INPUT_DUP_MAX_QUEUE {
+                self.dup_queue.pop_front();
+            }
+            let due = now + delay;
+            let pos = self
+                .dup_queue
+                .iter()
+                .position(|(t, _)| *t > due)
+                .unwrap_or(self.dup_queue.len());
+            self.dup_queue.insert(pos, (due, pkt.clone()));
+        }
+    }
+
     pub fn on_kcp_egress(&mut self, raw: Bytes, now: Instant) -> Vec<Bytes> {
         if is_fast_path_kcp_packet(&raw) {
             self.record_tx_udp(1);
             return vec![raw];
         }
+        let dup_candidate = self.encoder.target_shards < FEC_MIN_SHARDS
+            && self.pacer.queue.is_empty()
+            && raw.len() <= SMALL_INPUT_DUP_MAX_BYTES;
         let encoded = self.encoder.encode(raw, now);
         let mut immediate = Vec::new();
         for pkt in encoded {
             if let Some(ready) = self.pacer.push(pkt, now) {
+                if dup_candidate && immediate.is_empty() {
+                    self.schedule_small_input_dups(ready.clone(), now);
+                }
                 immediate.push(ready);
             }
         }
@@ -900,11 +952,24 @@ impl KcpLinkShaper {
         if let Some(flush) = self.encoder.flush_deadline() {
             next = next.min(flush);
         }
+        if let Some((dup_at, _)) = self.dup_queue.front() {
+            next = next.min(*dup_at);
+        }
         next
     }
 
     pub fn on_tick(&mut self, now: Instant) -> Vec<Bytes> {
         let mut to_send = Vec::new();
+
+        while let Some(&(due, _)) = self.dup_queue.front() {
+            if due <= now {
+                if let Some((_, pkt)) = self.dup_queue.pop_front() {
+                    to_send.push(pkt);
+                }
+            } else {
+                break;
+            }
+        }
 
         if let Some(parity) = self.encoder.flush_if_due(now) {
             if let Some(ready) = self.pacer.push(parity, now) {
@@ -1228,5 +1293,33 @@ mod tests {
         let evt4 = open_fast_input(&key, &p4, &mut last_seq).expect("open p4");
         assert_eq!(evt4, FastInputEvent::RelMove { cum_x: 12, cum_y: -1 });
         assert_eq!(tracker.apply(12, -1), (0, 0));
+    }
+
+    #[test]
+    fn small_kcp_input_packet_schedules_spaced_redundant_copies() {
+        let t0 = Instant::now();
+        let mut shaper = KcpLinkShaper::default();
+        let key_pkt = fake_kcp_data_packet(7, 80);
+
+        let immediate = shaper.on_kcp_egress(key_pkt.clone(), t0);
+        assert_eq!(immediate.len(), 1);
+        assert_eq!(immediate[0], key_pkt);
+        assert!(shaper.next_timer() <= t0 + SMALL_INPUT_DUP_DELAY_1);
+
+        // Before 4ms, no duplicate emitted yet.
+        assert!(shaper.on_tick(t0 + Duration::from_millis(2)).is_empty());
+        // At +4ms, 1 redundant copy is emitted.
+        let dup1 = shaper.on_tick(t0 + SMALL_INPUT_DUP_DELAY_1);
+        assert_eq!(dup1.len(), 1);
+        assert_eq!(dup1[0], key_pkt);
+
+        // Under >=3% wire loss, two spaced copies (+4ms and +10ms) are scheduled.
+        shaper.my_rx_wire_loss_permille = Some(50);
+        let click_pkt = fake_kcp_data_packet(8, 90);
+        assert_eq!(shaper.on_kcp_egress(click_pkt.clone(), t0).len(), 1);
+        assert_eq!(shaper.on_tick(t0 + SMALL_INPUT_DUP_DELAY_1).len(), 1);
+        let dup2 = shaper.on_tick(t0 + SMALL_INPUT_DUP_DELAY_2);
+        assert_eq!(dup2.len(), 1);
+        assert_eq!(dup2[0], click_pkt);
     }
 }

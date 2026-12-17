@@ -40,6 +40,8 @@ bool NativeDevice::Init(int64_t luid, ID3D11Device *device, int pool_size) {
   count_ = pool_size;
   texture_.resize(count_);
   std::fill(texture_.begin(), texture_.end(), nullptr);
+  rtv_.resize(count_);
+  std::fill(rtv_.begin(), rtv_.end(), nullptr);
   return true;
 }
 
@@ -210,6 +212,14 @@ bool NativeDevice::nv12_to_bgra_set_srv(ID3D11Texture2D *nv12Texture, int width,
 
 bool NativeDevice::nv12_to_bgra_set_rtv(ID3D11Texture2D *bgraTexture, int width,
                                         int height) {
+  (void)width;
+  (void)height;
+  if (index_ >= 0 && (size_t)index_ < rtv_.size() &&
+      (size_t)index_ < texture_.size() &&
+      texture_[index_].Get() == bgraTexture && rtv_[index_]) {
+    context_->OMSetRenderTargets(1, rtv_[index_].GetAddressOf(), NULL);
+    return true;
+  }
   RTV_.Reset();
 
   D3D11_RENDER_TARGET_VIEW_DESC rtDesc;
@@ -219,8 +229,6 @@ bool NativeDevice::nv12_to_bgra_set_rtv(ID3D11Texture2D *bgraTexture, int width,
   HRB(device_->CreateRenderTargetView(bgraTexture, &rtDesc,
                                       RTV_.ReleaseAndGetAddressOf()));
 
-  const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f}; // clear as black
-  context_->ClearRenderTargetView(RTV_.Get(), clearColor);
   context_->OMSetRenderTargets(1, RTV_.GetAddressOf(), NULL);
 
   return true;
@@ -343,9 +351,16 @@ bool NativeDevice::EnsureTexture(int width, int height) {
   desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
   desc.CPUAccessFlags = 0;
 
-  for (int i = 0; i < texture_.size(); i++) {
+  D3D11_RENDER_TARGET_VIEW_DESC rtDesc;
+  rtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  rtDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+  rtDesc.Texture2D.MipSlice = 0;
+  rtv_.resize(texture_.size());
+  for (size_t i = 0; i < texture_.size(); i++) {
     HRB(device_->CreateTexture2D(&desc, nullptr,
                                  texture_[i].ReleaseAndGetAddressOf()));
+    HRB(device_->CreateRenderTargetView(texture_[i].Get(), &rtDesc,
+                                        rtv_[i].ReleaseAndGetAddressOf()));
   }
 
   return true;
@@ -354,6 +369,9 @@ bool NativeDevice::EnsureTexture(int width, int height) {
 bool NativeDevice::SetTexture(ID3D11Texture2D *texture) {
   texture_[index_].Reset();
   texture_[index_] = texture;
+  if (index_ >= 0 && (size_t)index_ < rtv_.size()) {
+    rtv_[index_].Reset();
+  }
   return true;
 }
 
