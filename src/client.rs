@@ -4343,12 +4343,10 @@ pub fn start_video_thread<F, T>(
         let mut skip_beginning = 0;
         #[cfg(all(target_os = "android", feature = "hwcodec"))]
         let mut active_surface = None;
-        let mut skipped_renders = 0usize;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let is_queued = matches!(&data, MediaData::VideoQueue);
                         let vf = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
@@ -4433,28 +4431,14 @@ pub fn start_video_thread<F, T>(
                                     #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
                                     let render_count = 1usize;
                                     let decode_state = (format, handler.decoder.uses_hardware_decoding());
-                                    #[cfg(all(target_os = "android", feature = "hwcodec"))]
-                                    let can_skip_render = is_queued && active_surface.is_none();
-                                    #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
-                                    let can_skip_render = is_queued;
-                                    let queued = if can_skip_render {
-                                        video_queue.read().unwrap().len()
-                                    } else {
-                                        0
-                                    };
-                                    if should_skip_stale_render(queued, skipped_renders) {
-                                        skipped_renders += 1;
-                                    } else {
-                                        skipped_renders = 0;
-                                        for _ in 0..render_count {
-                                            video_callback(
-                                                display,
-                                                &mut handler.rgb,
-                                                handler.texture.texture,
-                                                pixelbuffer,
-                                                decode_state,
-                                            );
-                                        }
+                                    for _ in 0..render_count {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                            decode_state,
+                                        );
                                     }
 
                                     // chroma
@@ -4563,15 +4547,6 @@ pub fn start_audio_thread() -> MediaSender {
         log::info!("Audio decoder loop exits");
     });
     audio_sender
-}
-
-const STALE_RENDER_QUEUE_THRESHOLD: usize = 3;
-const MAX_CONSECUTIVE_SKIPPED_RENDERS: usize = 3;
-
-#[inline]
-fn should_skip_stale_render(queued: usize, skipped_in_a_row: usize) -> bool {
-    queued >= STALE_RENDER_QUEUE_THRESHOLD
-        && skipped_in_a_row < MAX_CONSECUTIVE_SKIPPED_RENDERS
 }
 
 #[inline]
@@ -6402,19 +6377,5 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
-    }
-
-    #[test]
-    fn stale_render_skips_only_on_real_backlog_and_bounds_consecutive_skips() {
-        // KCP micro-bursts of 1-2 queued frames must never skip rendering.
-        assert!(!should_skip_stale_render(0, 0));
-        assert!(!should_skip_stale_render(1, 0));
-        assert!(!should_skip_stale_render(2, 0));
-
-        // Once >=3 frames are queued, skip redundant renders to catch up,
-        // but always render again after MAX_CONSECUTIVE_SKIPPED_RENDERS.
-        assert!(should_skip_stale_render(3, 0));
-        assert!(should_skip_stale_render(5, 2));
-        assert!(!should_skip_stale_render(5, MAX_CONSECUTIVE_SKIPPED_RENDERS));
     }
 }
