@@ -2010,13 +2010,14 @@ impl<T: InvokeUiSession> Remote<T> {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
             let tolerable = if lan_or_relay {
-                std::cmp::max(12, std::cmp::min(min_decode_fps / 3, 24))
+                std::cmp::max(8, std::cmp::min(min_decode_fps / 5, 12))
             } else {
                 std::cmp::max(45, std::cmp::min(min_decode_fps, video_queue.capacity() / 2))
             };
+            let refresh_cooldown_secs = if lan_or_relay { 10 } else { 30 };
             if ctl.refresh_times < 20 // enough
                     && (video_queue.len() > tolerable
-                            && ctl.last_refresh_instant.map(|t| t.elapsed().as_secs() > 30).unwrap_or(true))
+                            && ctl.last_refresh_instant.map(|t| t.elapsed().as_secs() > refresh_cooldown_secs).unwrap_or(true))
             {
                 // Refresh causes client set_display, left frames cause flickering.
                 drop(video_queue);

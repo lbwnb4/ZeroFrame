@@ -65,6 +65,8 @@ const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
+const INITIAL_CAP_HOLDOFF_TICKS: u32 = 5; // 15s of clean <50ms excess before releasing a latched cap
+const MAX_CAP_HOLDOFF_TICKS: u32 = 20; // up to 60s holdoff on repeated congestion
 
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
@@ -302,6 +304,8 @@ pub struct VideoQoS {
     ratio: f32,
     latched_ratio_cap: Option<f32>,
     latched_fps_cap: Option<u32>,
+    clean_cap_ticks: u32,
+    cap_holdoff_ticks: u32,
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
@@ -321,6 +325,8 @@ impl Default for VideoQoS {
             ratio: BR_BALANCED,
             latched_ratio_cap: None,
             latched_fps_cap: None,
+            clean_cap_ticks: 0,
+            cap_holdoff_ticks: 0,
             users: Default::default(),
             displays: Default::default(),
             bitrate_store: 0,
@@ -431,6 +437,13 @@ impl VideoQoS {
 
 // User session management
 impl VideoQoS {
+    fn clear_latched_caps(&mut self) {
+        self.latched_ratio_cap = None;
+        self.latched_fps_cap = None;
+        self.clean_cap_ticks = 0;
+        self.cap_holdoff_ticks = 0;
+    }
+
     // Initialize new user session
     pub fn on_connection_open(&mut self, id: i32) {
         let user = UserData {
@@ -438,8 +451,7 @@ impl VideoQoS {
             ..Default::default()
         };
         self.users.insert(id, user);
-        self.latched_ratio_cap = None;
-        self.latched_fps_cap = None;
+        self.clear_latched_caps();
         self.abr_config = Config::get_option("enable-abr") != "N";
         self.sync_transport_congestion();
     }
@@ -452,6 +464,8 @@ impl VideoQoS {
             crate::kcp_fec::set_transport_congested(false);
             return;
         }
+        // A departed viewer may have caused the latched cap; let remaining viewers probe again.
+        self.clear_latched_caps();
         // The stream follows the remaining viewers at once; a departed viewer's
         // start-up guard left with its entry.
         self.adjust_fps();
@@ -511,8 +525,7 @@ impl VideoQoS {
             let quality_changed = user.quality.map(|(_, q)| q) != Some(new_quality);
             user.quality = quality;
             if quality_changed {
-                self.latched_ratio_cap = None;
-                self.latched_fps_cap = None;
+                self.clear_latched_caps();
                 self.ratio = self.latest_quality().ratio();
             } else if let Some(cap) = self.latched_ratio_cap {
                 self.ratio = self.latest_quality().ratio().min(cap);
@@ -843,8 +856,27 @@ impl VideoQoS {
         if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {
             // Elevated but unconfirmed: no change, and no cooldown either, so a
             // confirmation on the next reply is acted on at once.
+            self.clean_cap_ticks = 0;
             self.reset_send_counters();
             return;
+        }
+
+        if reduction.is_none() {
+            if max_delay < 50 {
+                if self.latched_ratio_cap.is_some() || self.latched_fps_cap.is_some() {
+                    self.clean_cap_ticks = self.clean_cap_ticks.saturating_add(1);
+                    let holdoff = self.cap_holdoff_ticks.max(INITIAL_CAP_HOLDOFF_TICKS);
+                    if self.clean_cap_ticks >= holdoff {
+                        self.latched_ratio_cap = None;
+                        self.clean_cap_ticks = 0;
+                        if self.latched_fps_cap.take().is_some() {
+                            self.adjust_fps();
+                        }
+                    }
+                }
+            } else {
+                self.clean_cap_ticks = 0;
+            }
         }
 
         let target_ratio = self.latest_quality().ratio();
@@ -900,6 +932,14 @@ impl VideoQoS {
                     Some(cap) => cap.min(next),
                     None => next,
                 });
+                self.clean_cap_ticks = 0;
+                self.cap_holdoff_ticks = if self.cap_holdoff_ticks == 0 {
+                    INITIAL_CAP_HOLDOFF_TICKS
+                } else {
+                    self.cap_holdoff_ticks
+                        .saturating_mul(2)
+                        .min(MAX_CAP_HOLDOFF_TICKS)
+                };
             }
             for user in self.users.values_mut() {
                 if user.delay.needs_bitrate_reduction()
@@ -913,6 +953,11 @@ impl VideoQoS {
                     });
                 }
             }
+        } else if self.latched_ratio_cap.is_none()
+            && self.latched_fps_cap.is_none()
+            && next >= target_ratio - f32::EPSILON
+        {
+            self.cap_holdoff_ticks = 0;
         }
         self.ratio = next;
         self.reset_send_counters();
@@ -938,6 +983,8 @@ impl VideoQoS {
             return;
         };
         self.latched_fps_cap = Some(next_cap);
+        self.clean_cap_ticks = 0;
+        self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(INITIAL_CAP_HOLDOFF_TICKS);
         self.adjust_fps_cap_instant = self.now();
         log::info!(
             "VideoQoS latched FPS cap -> {} under sustained low-bitrate congestion",
@@ -1126,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn congestion_cap_stays_latched_until_reconnect() {
+    fn congestion_cap_holds_steady_then_recovers_on_sustained_clean_link() {
         let mut qos = stable_qos();
         qos.new_display("monitor0".to_owned());
         qos.set_support_changing_quality("monitor0", true);
@@ -1137,25 +1184,47 @@ mod tests {
         let capped = qos.ratio();
         assert!(capped < BR_BEST, "expected congestion reduction, got {capped}");
 
-        // Even with sustained low delay and dynamic screen updates, ratio stays capped.
-        for _ in 0..10 {
+        // Flush the 2-sample delay window so clean ticks start from <50ms avg delay.
+        qos.user_network_delay(1, 10);
+
+        // During the holdoff window, ratio stays latched to avoid sawtooth oscillation.
+        for _ in 0..(INITIAL_CAP_HOLDOFF_TICKS - 1) {
             qos.advance_ms((ADJUST_RATIO_INTERVAL as u64) * 1000);
             qos.user_network_delay(1, 10);
             qos.update_display_data("monitor0", 30);
             assert!(
                 qos.ratio() <= capped + f32::EPSILON,
-                "ratio should remain latched at {capped}, got {}",
+                "ratio should remain latched during holdoff at {capped}, got {}",
                 qos.ratio()
             );
         }
 
-        // Reconnecting clears the latched cap.
-        qos.on_connection_close(1);
+        // Once sustained low delay outlasts the holdoff, ratio unlocks and recovers.
+        qos.advance_ms((ADJUST_RATIO_INTERVAL as u64) * 1000);
+        qos.user_network_delay(1, 10);
+        qos.update_display_data("monitor0", 30);
+        assert!(
+            qos.ratio() > capped,
+            "ratio should unlock and climb above {capped} after sustained clean link, got {}",
+            qos.ratio()
+        );
+
+        // If a slow viewer leaves while a healthy viewer stays, the cap clears immediately.
         qos.on_connection_open(2);
-        qos.new_display("monitor0".to_owned());
-        qos.set_support_changing_quality("monitor0", true);
         qos.user_image_quality(2, ImageQuality::Best.value());
-        assert_eq!(qos.ratio(), BR_BEST);
+        qos.user_network_delay(2, 10);
+        qos.advance_ms((ADJUST_RATIO_INTERVAL as u64) * 1000);
+        qos.user_network_delay(2, 800);
+        let re_capped = qos.ratio();
+        assert!(re_capped < BR_BEST);
+        qos.on_connection_close(2);
+        qos.advance_ms((ADJUST_RATIO_INTERVAL as u64) * 1000);
+        qos.user_network_delay(1, 10);
+        qos.update_display_data("monitor0", 30);
+        assert!(
+            qos.ratio() > re_capped,
+            "remaining healthy viewer should recover immediately after slow viewer closes"
+        );
     }
 
     #[test]
