@@ -1143,7 +1143,9 @@ class _RemotePageState extends State<RemotePage>
       Positioned(
         top: 10,
         right: 10,
-        child: QualityMonitor(_ffi.qualityMonitorModel),
+        child: RepaintBoundary(
+          child: QualityMonitor(_ffi.qualityMonitorModel),
+        ),
       ),
     );
     return Stack(
@@ -1306,7 +1308,7 @@ class _ImagePaintState extends State<ImagePaint> {
       final paintWidget =
           m.useTextureRender || widget.ffi.ffiModel.pi.forceTextureRender
               ? _BuildPaintTextureRender(
-                  c, s, Offset.zero, paintSize, isViewOriginal())
+                  c, s, dpr, Offset.zero, paintSize, isViewOriginal())
               : _buildScrollbarNonTextureRender(m, paintSize, s);
       return NotificationListener<ScrollNotification>(
           onNotification: (notification) {
@@ -1330,6 +1332,7 @@ class _ImagePaintState extends State<ImagePaint> {
                 ? _BuildPaintTextureRender(
                     c,
                     s,
+                    dpr,
                     Offset(
                       isLinux ? c.x.toInt().toDouble() : c.x,
                       isLinux ? c.y.toInt().toDouble() : c.y,
@@ -1430,8 +1433,8 @@ class _ImagePaintState extends State<ImagePaint> {
     );
   }
 
-  Widget _BuildPaintTextureRender(
-      CanvasModel c, double s, Offset offset, Size size, bool isViewOriginal) {
+  Widget _BuildPaintTextureRender(CanvasModel c, double s, double dpr,
+      Offset offset, Size size, bool isViewOriginal) {
     final ffiModel = c.parent.target!.ffiModel;
     final displays = ffiModel.pi.getCurDisplays();
     final children = <Widget>[];
@@ -1447,6 +1450,8 @@ class _ImagePaintState extends State<ImagePaint> {
       if (true) {
         // both "textureId.value != -1" and "true" seems ok
         final sizeScale = isPeerLinux ? s / displays[i].scale : s;
+        final isPixelAligned =
+            isViewOriginal || ((sizeScale * dpr) - 1.0).abs() < 0.01;
         children.add(Positioned(
           left: (displays[i].x - rect.left) * s + offset.dx,
           top: (displays[i].y - rect.top) * s + offset.dy,
@@ -1455,18 +1460,21 @@ class _ImagePaintState extends State<ImagePaint> {
           child: _trackCursorDisplay(
             Obx(() => Texture(
                   textureId: textureId.value,
-                  filterQuality:
-                      isViewOriginal ? FilterQuality.none : FilterQuality.low,
+                  filterQuality: isPixelAligned
+                      ? FilterQuality.none
+                      : FilterQuality.low,
                 )),
             displays[i],
           ),
         ));
       }
     }
-    return SizedBox(
-      width: size.width,
-      height: size.height,
-      child: Stack(children: children),
+    return RepaintBoundary(
+      child: SizedBox(
+        width: size.width,
+        height: size.height,
+        child: Stack(children: children),
+      ),
     );
   }
 
@@ -1732,16 +1740,18 @@ class _FullscreenControlBarState extends State<_FullscreenControlBar> {
     return Positioned(
       top: 0,
       left: left,
-      child: MouseRegion(
-        onEnter: (_) => _handleHover(true),
-        onExit: (_) => _handleHover(false),
-        child: GestureDetector(
-          onHorizontalDragUpdate: (d) => _handleDrag(d, screenWidth),
-          child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 140),
-            switchInCurve: Curves.easeOut,
-            switchOutCurve: Curves.easeIn,
-            child: _expanded ? _buildExpandedBar() : _buildCollapsedHandle(),
+      child: RepaintBoundary(
+        child: MouseRegion(
+          onEnter: (_) => _handleHover(true),
+          onExit: (_) => _handleHover(false),
+          child: GestureDetector(
+            onHorizontalDragUpdate: (d) => _handleDrag(d, screenWidth),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 140),
+              switchInCurve: Curves.easeOut,
+              switchOutCurve: Curves.easeIn,
+              child: _expanded ? _buildExpandedBar() : _buildCollapsedHandle(),
+            ),
           ),
         ),
       ),

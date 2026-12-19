@@ -65,8 +65,8 @@ const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
-const INITIAL_CAP_HOLDOFF_TICKS: u32 = 5; // 15s of clean <50ms excess before releasing a latched cap
-const MAX_CAP_HOLDOFF_TICKS: u32 = 20; // up to 60s holdoff on repeated congestion
+const INITIAL_CAP_HOLDOFF_TICKS: u32 = 3; // 9s of healthy <100ms excess before releasing a latched cap
+const MAX_CAP_HOLDOFF_TICKS: u32 = 6; // up to 18s holdoff on repeated congestion
 
 #[derive(Default, Debug, Clone)]
 struct UserDelay {
@@ -862,20 +862,19 @@ impl VideoQoS {
         }
 
         if reduction.is_none() {
-            if max_delay < 50 {
+            if max_delay < 100 {
                 if self.latched_ratio_cap.is_some() || self.latched_fps_cap.is_some() {
                     self.clean_cap_ticks = self.clean_cap_ticks.saturating_add(1);
                     let holdoff = self.cap_holdoff_ticks.max(INITIAL_CAP_HOLDOFF_TICKS);
                     if self.clean_cap_ticks >= holdoff {
                         self.latched_ratio_cap = None;
                         self.clean_cap_ticks = 0;
+                        self.cap_holdoff_ticks = INITIAL_CAP_HOLDOFF_TICKS;
                         if self.latched_fps_cap.take().is_some() {
                             self.adjust_fps();
                         }
                     }
                 }
-            } else {
-                self.clean_cap_ticks = 0;
             }
         }
 
@@ -1266,6 +1265,48 @@ mod tests {
             qos.user_network_delay(1, 10);
         }
         assert_eq!(qos.fps(), 120);
+    }
+
+    #[test]
+    fn latched_30fps_cap_auto_recovers_with_mild_wifi_jitter() {
+        let mut qos = stable_qos();
+        qos.new_display("monitor0".to_owned());
+        qos.set_support_changing_quality("monitor0", true);
+        qos.user_custom_fps(1, 60);
+        qos.user_image_quality(1, ImageQuality::Low.value());
+        qos.ratio = qos.min_ratio();
+        for _ in 0..30 {
+            qos.user_network_delay(1, 15);
+        }
+        assert_eq!(qos.fps(), 60);
+
+        for expected in [45, 30] {
+            qos.advance_ms((ADJUST_RATIO_INTERVAL as u64) * 1000);
+            for _ in 0..3 {
+                qos.user_network_delay(1, 800);
+            }
+            for _ in 0..6 {
+                qos.user_network_delay(1, 15);
+            }
+            assert_eq!(qos.fps(), expected);
+        }
+
+        // Mild Wi-Fi jitter (~75ms RTT = ~60ms excess, <100ms) must still allow
+        // the latched 30fps cap to auto-release without reconnecting or switching FPS.
+        for _ in 0..MAX_CAP_HOLDOFF_TICKS {
+            qos.advance_ms((ADJUST_RATIO_INTERVAL as u64) * 1000);
+            qos.user_network_delay(1, 75);
+            qos.user_network_delay(1, 75);
+            qos.update_display_data("monitor0", 30);
+        }
+        for _ in 0..10 {
+            qos.user_network_delay(1, 15);
+        }
+        assert_eq!(
+            qos.fps(),
+            60,
+            "latched 30fps cap should auto-recover to 60fps under mild Wi-Fi jitter"
+        );
     }
 
     #[test]

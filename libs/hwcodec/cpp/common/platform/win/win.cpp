@@ -323,7 +323,6 @@ bool NativeDevice::nv12_to_bgra_set_vertex_buffer() {
 
 bool NativeDevice::nv12_to_bgra_draw() {
   context_->Draw(NUMVERTICES, 0);
-  context_->Flush();
   return true;
 }
 
@@ -393,7 +392,10 @@ int NativeDevice::next() {
   return index_;
 }
 
-void NativeDevice::EndQuery() { context_->End(query_.Get()); }
+void NativeDevice::EndQuery() {
+  context_->End(query_.Get());
+  context_->Flush();
+}
 
 bool NativeDevice::Query() {
   constexpr int SPIN_ATTEMPTS = 100;
@@ -406,7 +408,8 @@ bool NativeDevice::Query() {
   // The timeout bounds polling, not a GetData call blocked inside the driver.
   while (true) {
     BOOL bResult = FALSE;
-    HRESULT hr = context_->GetData(query_.Get(), &bResult, sizeof(BOOL), 0);
+    HRESULT hr = context_->GetData(query_.Get(), &bResult, sizeof(BOOL),
+                                   D3D11_ASYNC_GETDATA_DONOTFLUSH);
     if (FAILED(hr)) {
       LOG_ERROR(std::string("GetData failed, hr = ") + std::to_string(hr));
       return false;

@@ -2010,7 +2010,7 @@ impl<T: InvokeUiSession> Remote<T> {
             let ctl = &mut thread.fps_control;
             let video_queue = thread.video_queue.read().unwrap();
             let tolerable = if lan_or_relay {
-                std::cmp::max(8, std::cmp::min(min_decode_fps / 5, 12))
+                std::cmp::max(5, std::cmp::min(min_decode_fps / 8, 7))
             } else {
                 std::cmp::max(45, std::cmp::min(min_decode_fps, video_queue.capacity() / 2))
             };
@@ -2097,7 +2097,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             .ok();
                     } else {
                         let video_queue = thread.video_queue.read().unwrap();
-                        if video_queue.force_push((std::time::Instant::now(), vf)).is_some() {
+                        if video_queue.force_push(vf).is_some() {
                             drop(video_queue);
                             let can_refresh = thread
                                 .fps_control
@@ -3550,7 +3550,7 @@ struct FpsControl {
 }
 
 struct VideoThread {
-    video_queue: Arc<RwLock<ArrayQueue<(std::time::Instant, VideoFrame)>>>,
+    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     video_sender: MediaSender,
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<AtomicUsize>,
@@ -3674,7 +3674,7 @@ mod tests {
             {
                 let queue = remote.video_threads[&0].video_queue.read().unwrap();
                 for _ in 0..3 {
-                    assert!(queue.push((std::time::Instant::now(), VideoFrame::new())).is_ok());
+                    assert!(queue.push(VideoFrame::new()).is_ok());
                 }
             }
             remote

@@ -194,6 +194,7 @@ class _DesktopControlCenterPanelState
   late String _viewStyle;
   late bool _audioDisabled;
   late bool _showQualityMonitor;
+  late bool _i444;
 
   SessionID get _sessionId => widget.ffi.sessionId;
 
@@ -211,6 +212,10 @@ class _DesktopControlCenterPanelState
     _showQualityMonitor = bind.sessionGetToggleOptionSync(
       sessionId: _sessionId,
       arg: 'show-quality-monitor',
+    );
+    _i444 = bind.sessionGetToggleOptionSync(
+      sessionId: _sessionId,
+      arg: kOptionI444,
     );
   }
 
@@ -758,6 +763,44 @@ class _DesktopControlCenterPanelState
                                 _qualityPill(
                                     kRemoteImageQualityBalanced, '均衡'),
                                 _qualityPill(kRemoteImageQualityLow, '流畅'),
+                                _pill(
+                                  label: '真彩 4:4:4',
+                                  selected: _i444,
+                                  onTap: () async {
+                                    final next = !_i444;
+                                    await bind.sessionToggleOption(
+                                      sessionId: _sessionId,
+                                      value: kOptionI444,
+                                    );
+                                    if (next &&
+                                        _codec != 'vp9' &&
+                                        _codec != 'av1') {
+                                      setState(() {
+                                        _i444 = next;
+                                        _codec = 'vp9';
+                                      });
+                                      await bind.sessionPeerOption(
+                                        sessionId: _sessionId,
+                                        name: kOptionCodecPreference,
+                                        value: 'vp9',
+                                      );
+                                      showToast('已切换 VP9 4:4:4 真彩模式');
+                                    } else {
+                                      setState(() => _i444 = next);
+                                      if (!next && _codec == 'vp9') {
+                                        setState(() => _codec = 'auto');
+                                        await bind.sessionPeerOption(
+                                          sessionId: _sessionId,
+                                          name: kOptionCodecPreference,
+                                          value: 'auto',
+                                        );
+                                      }
+                                    }
+                                    bind.sessionChangePreferCodec(
+                                      sessionId: _sessionId,
+                                    );
+                                  },
+                                ),
                               ],
                             ),
                           ],

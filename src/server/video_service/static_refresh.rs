@@ -16,6 +16,17 @@ const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
+const SHARP_SETTLE_DELAY: Duration = Duration::from_millis(150);
+const SHARP_BOOST_FRAMES: usize = 4;
+const SHARP_BOOST_MIN_QUALITY: f32 = 0.4;
+
+fn compute_sharp_boost_ratio(quality: f32) -> Option<f32> {
+    if quality < SHARP_BOOST_MIN_QUALITY || quality >= BR_BEST - 0.05 {
+        return None;
+    }
+    let boosted = (quality * 1.85).clamp(quality, BR_BEST);
+    (boosted > quality + 0.05).then_some(boosted)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HardwareBackend {
@@ -79,14 +90,20 @@ pub(super) struct StaticRefresh<'a> {
     width: usize,
     height: usize,
     last_encode: Instant,
+    last_motion_at: Instant,
     #[cfg(test)]
     elapsed_since_encode: Duration,
+    #[cfg(test)]
+    elapsed_since_motion: Duration,
     repeat_output_counter: usize,
     repeat_output_limit: usize,
     repeat_no_outputs: usize,
     repeat_failures: usize,
     source_ready: bool,
     locked_fps: bool,
+    sharp_boost_active: bool,
+    sharp_boost_done: bool,
+    sharp_boost_frames: usize,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
 }
@@ -133,14 +150,20 @@ impl<'a> StaticRefresh<'a> {
             width,
             height,
             last_encode: Instant::now(),
+            last_motion_at: Instant::now(),
             #[cfg(test)]
             elapsed_since_encode: Duration::ZERO,
+            #[cfg(test)]
+            elapsed_since_motion: Duration::ZERO,
             repeat_output_counter: 0,
             repeat_output_limit: 0,
             repeat_no_outputs: 0,
             repeat_failures: 0,
             source_ready: false,
             locked_fps: false,
+            sharp_boost_active: false,
+            sharp_boost_done: false,
+            sharp_boost_frames: 0,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
@@ -150,11 +173,25 @@ impl<'a> StaticRefresh<'a> {
         self.locked_fps = locked;
     }
 
+    pub(super) fn restore_quality_if_boosted(&mut self, base_quality: f32, encoder: &mut Encoder) {
+        if self.sharp_boost_active {
+            let _ = encoder.set_quality(base_quality);
+            self.sharp_boost_active = false;
+        }
+    }
+
     pub(super) fn on_frame(&mut self, _frame: &EncodeInput) {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
         self.source_ready = false;
+        self.last_motion_at = Instant::now();
+        #[cfg(test)]
+        {
+            self.elapsed_since_motion = Duration::ZERO;
+        }
+        self.sharp_boost_done = false;
+        self.sharp_boost_frames = 0;
         #[cfg(all(windows, feature = "vram"))]
         {
             self.has_texture =
@@ -258,6 +295,30 @@ impl<'a> StaticRefresh<'a> {
                 Ok(())
             })?;
 
+            let congested = crate::kcp_fec::is_transport_congested();
+            if self.sharp_boost_active && congested {
+                let _ = encoder.set_quality(quality);
+                self.sharp_boost_active = false;
+                self.sharp_boost_done = true;
+            } else if !self.sharp_boost_done
+                && !self.sharp_boost_active
+                && !congested
+                && encoder.support_changing_quality()
+            {
+                #[cfg(not(test))]
+                let motion_idle = now.saturating_duration_since(self.last_motion_at);
+                #[cfg(test)]
+                let motion_idle = self.elapsed_since_motion;
+                if motion_idle >= SHARP_SETTLE_DELAY {
+                    if let Some(boosted) = compute_sharp_boost_ratio(quality) {
+                        if encoder.set_quality(boosted).is_ok() {
+                            self.sharp_boost_active = true;
+                            self.sharp_boost_frames = 0;
+                        }
+                    }
+                }
+            }
+
             let result = encoder.encode_to_message(frame, ms);
             self.last_encode = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9) {
                 Instant::now()
@@ -272,12 +333,22 @@ impl<'a> StaticRefresh<'a> {
             let mut vf = match result {
                 Ok(vf) if vf.union.is_none() => {
                     self.repeat_no_outputs += 1;
+                    if self.sharp_boost_active {
+                        let _ = encoder.set_quality(quality);
+                        self.sharp_boost_active = false;
+                        self.sharp_boost_done = true;
+                    }
                     return Ok(());
                 }
                 Ok(vf) => vf,
                 Err(error) => {
                     self.repeat_no_outputs += 1;
                     self.repeat_failures += 1;
+                    if self.sharp_boost_active {
+                        let _ = encoder.set_quality(quality);
+                        self.sharp_boost_active = false;
+                        self.sharp_boost_done = true;
+                    }
                     if error.is::<scrap::VpxNoOutput>() {
                         hbb_common::throttled_log!(
                             Duration::from_secs(60),
@@ -297,6 +368,14 @@ impl<'a> StaticRefresh<'a> {
             };
             self.repeat_output_counter += 1;
             self.repeat_failures = 0;
+            if self.sharp_boost_active {
+                self.sharp_boost_frames += 1;
+                if self.sharp_boost_frames >= SHARP_BOOST_FRAMES {
+                    let _ = encoder.set_quality(quality);
+                    self.sharp_boost_active = false;
+                    self.sharp_boost_done = true;
+                }
+            }
             let encoded_frames = super::video_frame_count(&vf);
             vf.display = self.display_idx as _;
             let mut msg = Message::new();
@@ -858,6 +937,160 @@ mod tests {
         refresh.elapsed_since_encode = Duration::from_millis(2);
         attempt(&mut refresh, &calls, &[1], Duration::from_millis(11));
         assert_eq!(calls.get(), 1);
+    }
+
+    struct QualityTrackingEncoder {
+        qualities: Rc<std::cell::RefCell<Vec<f32>>>,
+        encoded: Rc<Cell<usize>>,
+    }
+
+    impl EncoderApi for QualityTrackingEncoder {
+        fn new(_: EncoderCfg, _: bool) -> ResultType<Self> {
+            unreachable!()
+        }
+
+        fn encode_to_message(&mut self, _: EncodeInput, _: i64) -> ResultType<VideoFrame> {
+            self.encoded.set(self.encoded.get() + 1);
+            let mut vf = VideoFrame::new();
+            vf.set_h265s(Default::default());
+            Ok(vf)
+        }
+
+        fn yuvfmt(&self) -> EncodeYuvFormat {
+            unreachable!()
+        }
+
+        #[cfg(feature = "vram")]
+        fn input_texture(&self) -> bool {
+            false
+        }
+
+        fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+            self.qualities.borrow_mut().push(ratio);
+            Ok(())
+        }
+
+        fn bitrate(&self) -> u32 {
+            0
+        }
+
+        fn support_changing_quality(&self) -> bool {
+            true
+        }
+
+        fn latency_free(&self) -> bool {
+            true
+        }
+
+        fn is_hardware(&self) -> bool {
+            true
+        }
+
+        fn disable(&self) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn build_to_sharp_boosts_static_frames_after_settle_and_restores_quality() {
+        crate::kcp_fec::set_transport_congested(false);
+        let sp = GenericService::new("build-to-sharp-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::H265,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        refresh.set_locked_fps(true);
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+
+        let qualities = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let encoded = Rc::new(Cell::new(0));
+        let mut encoder = Encoder {
+            codec: Box::new(QualityTrackingEncoder {
+                qualities: Rc::clone(&qualities),
+                encoded: Rc::clone(&encoded),
+            }),
+        };
+        let mut ctl = VideoFrameController::new(0);
+        let spf = Duration::from_millis(16);
+
+        // Before settle delay (50ms < 150ms), must not boost quality during active motion gaps.
+        refresh.elapsed_since_motion = Duration::from_millis(50);
+        refresh
+            .try_encode(&[1], spf, BR_BALANCED, Instant::now(), 0, &mut encoder, &mut ctl)
+            .unwrap();
+        assert!(qualities.borrow().is_empty());
+
+        // After settle delay (>= 150ms), boosts once for SHARP_BOOST_FRAMES and then restores.
+        refresh.elapsed_since_motion = SHARP_SETTLE_DELAY;
+        for _ in 0..SHARP_BOOST_FRAMES {
+            refresh
+                .try_encode(&[1], spf, BR_BALANCED, Instant::now(), 0, &mut encoder, &mut ctl)
+                .unwrap();
+        }
+        let log = qualities.borrow().clone();
+        assert_eq!(log.len(), 2);
+        assert!(log[0] > BR_BALANCED && log[0] <= BR_BEST);
+        assert!((log[1] - BR_BALANCED).abs() < 1e-4);
+
+        // Further static frames must not re-trigger the boost.
+        refresh
+            .try_encode(&[1], spf, BR_BALANCED, Instant::now(), 0, &mut encoder, &mut ctl)
+            .unwrap();
+        assert_eq!(qualities.borrow().len(), 2);
+    }
+
+    #[test]
+    fn build_to_sharp_restores_on_motion_and_skips_when_congested() {
+        let sp = GenericService::new("build-to-sharp-motion-test".to_owned(), false);
+        let recorder = Arc::new(Mutex::new(None));
+        let mut refresh = new_refresh(
+            VideoSource::Monitor,
+            CodecFormat::H265,
+            &sp,
+            &recorder,
+            0,
+            1,
+            1,
+        );
+        refresh.set_locked_fps(true);
+        refresh.on_frame(&EncodeInput::YUV(&[1]));
+        refresh.on_encoded(true);
+
+        let qualities = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let encoded = Rc::new(Cell::new(0));
+        let mut encoder = Encoder {
+            codec: Box::new(QualityTrackingEncoder {
+                qualities: Rc::clone(&qualities),
+                encoded: Rc::clone(&encoded),
+            }),
+        };
+        let mut ctl = VideoFrameController::new(0);
+        let spf = Duration::from_millis(16);
+
+        // Under active congestion, boost must stay disabled.
+        crate::kcp_fec::set_transport_congested(true);
+        refresh.elapsed_since_motion = SHARP_SETTLE_DELAY;
+        refresh
+            .try_encode(&[1], spf, BR_BALANCED, Instant::now(), 0, &mut encoder, &mut ctl)
+            .unwrap();
+        assert!(qualities.borrow().is_empty());
+
+        // When clean, boost starts on frame 1 and restores immediately when new motion arrives.
+        crate::kcp_fec::set_transport_congested(false);
+        refresh
+            .try_encode(&[1], spf, BR_BALANCED, Instant::now(), 0, &mut encoder, &mut ctl)
+            .unwrap();
+        assert_eq!(qualities.borrow().len(), 1);
+        refresh.restore_quality_if_boosted(BR_BALANCED, &mut encoder);
+        assert_eq!(qualities.borrow().len(), 2);
+        assert!((qualities.borrow()[1] - BR_BALANCED).abs() < 1e-4);
     }
 }
 

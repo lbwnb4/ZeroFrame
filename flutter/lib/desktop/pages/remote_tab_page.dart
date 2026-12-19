@@ -222,14 +222,19 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         ? buildVirtualWindowFrame(context, child)
         : workaroundWindowBorder(
             context,
-            Obx(() => Container(
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                        color: MyTheme.color(context).border!,
-                        width: stateGlobal.windowBorderWidth.value),
-                  ),
-                  child: child,
-                )));
+            Obx(() {
+              final borderWidth = stateGlobal.windowBorderWidth.value;
+              return Container(
+                decoration: borderWidth > 0
+                    ? BoxDecoration(
+                        border: Border.all(
+                            color: MyTheme.color(context).border!,
+                            width: borderWidth),
+                      )
+                    : null,
+                child: child,
+              );
+            }));
     return isMacOS || kUseCompatibleUiMode
         ? tabWidget
         : Obx(() => SubWindowDragToResizeArea(

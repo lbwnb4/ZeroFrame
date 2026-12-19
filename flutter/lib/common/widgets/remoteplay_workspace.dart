@@ -860,6 +860,11 @@ class RemotePlayWorkspaceState extends State<RemotePlayWorkspace>
               key: kOptionRemotePlayDirectoryToken, value: dirToken);
           unawaited(bind.mainSetOption(
               key: kOptionRemotePlayDirectoryToken, value: dirToken));
+          ScreenWatchdogService.instance.syncAuth(
+            token: dirToken,
+            deviceId: myId,
+            deviceName: RemotePlayDirectoryClient.currentHostname(),
+          );
           if (mounted) {
             setState(() => _directoryAccountPeers = loginRes.devices);
           }

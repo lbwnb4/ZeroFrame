@@ -40,9 +40,9 @@ void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
       c->rc_max_rate = c->bit_rate;
       c->bit_rate--; // cbr with vbr
     } else if (name.find("amf") != std::string::npos) {
-      c->rc_max_rate = c->bit_rate;
+      c->rc_max_rate = c->bit_rate + c->bit_rate / 2;
       c->rc_buffer_size =
-          static_cast<int>(std::max<int64_t>(c->bit_rate / 5, 250000));
+          static_cast<int>(std::max<int64_t>(c->bit_rate / 2, 500000));
     }
   }
   /* frames per second */
@@ -84,11 +84,17 @@ bool set_lantency_free(void *priv_data, const std::string &name) {
     if ((ret = av_opt_set(priv_data, "usage", "ultralowlatency", 0)) < 0) {
       LOG_WARN(std::string("amf set usage=ultralowlatency skipped, ret = ") + av_err2str(ret));
     }
-    if ((ret = av_opt_set(priv_data, "quality", "speed", 0)) < 0) {
-      LOG_WARN(std::string("amf set quality=speed skipped, ret = ") + av_err2str(ret));
+    if ((ret = av_opt_set(priv_data, "quality", "balanced", 0)) < 0) {
+      LOG_WARN(std::string("amf set quality=balanced skipped, ret = ") + av_err2str(ret));
     }
     if ((ret = av_opt_set(priv_data, "preanalysis", "0", 0)) < 0) {
       LOG_WARN(std::string("amf set preanalysis=0 skipped, ret = ") + av_err2str(ret));
+    }
+    if ((ret = av_opt_set(priv_data, "vbaq", "1", 0)) < 0) {
+      LOG_WARN(std::string("amf set vbaq=1 skipped, ret = ") + av_err2str(ret));
+    }
+    if ((ret = av_opt_set(priv_data, "skip_frame", "0", 0)) < 0) {
+      LOG_WARN(std::string("amf set skip_frame=0 skipped, ret = ") + av_err2str(ret));
     }
   }
   if (name.find("qsv") != std::string::npos) {
@@ -314,9 +320,9 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
     if (name.find("qsv") != std::string::npos) {
       c->rc_max_rate = c->bit_rate;
     } else if (name.find("amf") != std::string::npos) {
-      c->rc_max_rate = c->bit_rate;
+      c->rc_max_rate = c->bit_rate + c->bit_rate / 2;
       c->rc_buffer_size =
-          static_cast<int>(std::max<int64_t>(c->bit_rate / 5, 250000));
+          static_cast<int>(std::max<int64_t>(c->bit_rate / 2, 500000));
     }
   }
   return true;

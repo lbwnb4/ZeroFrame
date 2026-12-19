@@ -10,6 +10,8 @@ import 'package:flutter_hbb/common/android_keep_alive.dart';
 import 'package:flutter_hbb/common/native_notifier.dart';
 import 'package:flutter_hbb/common/remoteplay_directory.dart';
 import 'package:flutter_hbb/common/watchdog_vision.dart';
+import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'package:win32/win32.dart' as win32;
 
@@ -688,15 +690,30 @@ class ScreenWatchdogService {
     unreadAlertCount.value = 0;
   }
 
+  Future<String> _resolveToken() async {
+    if (_token.isNotEmpty) return _token;
+    try {
+      final local =
+          bind.mainGetLocalOption(key: kOptionRemotePlayDirectoryToken).trim();
+      if (local.isNotEmpty) return local;
+      final shared =
+          (await bind.mainGetOption(key: kOptionRemotePlayDirectoryToken))
+              .trim();
+      if (shared.isNotEmpty) return shared;
+    } catch (_) {}
+    return '';
+  }
+
   Future<List<String>> fetchDeviceWindows(String deviceId) async {
     final targetId = deviceId.trim();
     if (targetId.isEmpty) return const [];
     if (!kIsWeb && Platform.isWindows && targetId == _myDeviceId) {
       return enumerateWindowsOpenWindowTitles();
     }
-    if (_token.isEmpty) return const [];
+    final token = await _resolveToken();
+    if (token.isEmpty) return const [];
     final list = await RemotePlayDirectoryClient.listWatchdogWindows(
-      token: _token,
+      token: token,
       deviceId: targetId,
     );
     return list ?? const [];
@@ -714,10 +731,11 @@ class ScreenWatchdogService {
     String processName = '',
     String note = '',
   }) async {
-    if (_token.isEmpty) return false;
+    final token = await _resolveToken();
+    if (token.isEmpty) return false;
     await NativeNotifier.requestPermissionIfNeeded();
     final updated = await RemotePlayDirectoryClient.upsertWatchdogTask(
-      token: _token,
+      token: token,
       deviceId: deviceId,
       deviceName: deviceName,
       mode: mode,
@@ -738,9 +756,10 @@ class ScreenWatchdogService {
   }
 
   Future<bool> cancelTask(String taskId) async {
-    if (_token.isEmpty) return false;
+    final token = await _resolveToken();
+    if (token.isEmpty) return false;
     final updated = await RemotePlayDirectoryClient.upsertWatchdogTask(
-      token: _token,
+      token: token,
       taskId: taskId,
       deviceId: '',
       active: false,
@@ -756,10 +775,11 @@ class ScreenWatchdogService {
     required String deviceId,
     required String deviceName,
   }) async {
-    if (_token.isEmpty) return false;
+    final token = await _resolveToken();
+    if (token.isEmpty) return false;
     await NativeNotifier.requestPermissionIfNeeded();
     final pushed = await RemotePlayDirectoryClient.pushWatchdogAlert(
-      token: _token,
+      token: token,
       deviceId: deviceId,
       deviceName: deviceName,
       mode: 'test',
@@ -767,16 +787,17 @@ class ScreenWatchdogService {
       body: '设备 $deviceName 与当前账号的 PC / 手机系统通知已打通！',
     );
     if (pushed != null) {
-      unawaited(_pollTick());
+      if (_token.isNotEmpty) unawaited(_pollTick());
       return true;
     }
     return false;
   }
 
   Future<void> refreshTasks() async {
-    if (_token.isEmpty) return;
+    final token = await _resolveToken();
+    if (token.isEmpty) return;
     final tasks = await RemotePlayDirectoryClient.listWatchdogTasks(
-      token: _token,
+      token: token,
     );
     if (tasks != null) {
       activeTasks.assignAll(tasks);

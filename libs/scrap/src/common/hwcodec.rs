@@ -289,6 +289,9 @@ impl HwRamEncoder {
         if config.name.contains("mediacodec") {
             return RC_VBR;
         }
+        if config.name.contains("amf") {
+            return RC_VBR;
+        }
         RC_CBR
     }
 
@@ -308,7 +311,23 @@ impl HwRamEncoder {
                 ((fps as f32) / 30.0).powf(0.66).min(2.5)
             }
         } else {
-            Self::fps_bitrate_scale(fps)
+            let low_scale = Self::fps_bitrate_scale(fps);
+            // Smoothly ramp from BR_SPEED (1.0) to 1.35 so Balanced (1.8) stays
+            // crisp even when 16%-25% adaptive FEC lowers effective_ratio to ~1.44.
+            let full_balanced_floor = crate::codec::BR_BALANCED * 0.75;
+            if ratio <= crate::codec::BR_SPEED {
+                low_scale
+            } else {
+                let high_scale = if fps <= 30 {
+                    1.20
+                } else {
+                    (1.20 * ((fps as f32) / 30.0).powf(0.50)).min(2.4)
+                };
+                let t = ((ratio - crate::codec::BR_SPEED)
+                    / (full_balanced_floor - crate::codec::BR_SPEED))
+                    .clamp(0.0, 1.0);
+                low_scale + (high_scale - low_scale) * t
+            }
         }
     }
 

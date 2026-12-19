@@ -695,7 +695,13 @@ impl Client {
                 ).await?;
                 Ok((connected, (0, rendezvous_server.clone()), false))
             }.boxed();
-            return race_transports_prefer_webrtc(fut.boxed(), vec![fast], 250, |result| result.0.1).await;
+            return race_transports_prefer_webrtc(
+                fut.boxed(),
+                vec![fast],
+                crate::relay_transport::DIRECT_WINDOW.as_millis() as u64,
+                |result| result.0.1,
+            )
+            .await;
         }
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -2004,7 +2010,7 @@ impl Client {
     }
 
     async fn probe_udp_candidate(uuid: &str) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(6), async {
             let (socket, address) = crate::relay_transport::exchange_udp_address(uuid, false).await?;
             crate::punch_udp_to(socket.clone(), address, false).await?;
             let (kcp, stream) = KcpStream::connect(socket, Duration::from_millis(3000)).await?;
@@ -2081,7 +2087,12 @@ impl Client {
         switch_code: &str,
         candidate_uuid: Option<&str>,
     ) -> ResultType<(String, bool, Vec<u8>)> {
-        let attempts = if candidate_uuid.is_some() { 1 } else { 3 };
+        const CANDIDATE_RELAY_TIMEOUTS_MS: [u64; 3] = [900, 2000, 3000];
+        let attempts = if candidate_uuid.is_some() {
+            CANDIDATE_RELAY_TIMEOUTS_MS.len()
+        } else {
+            3
+        };
         for i in 1..=attempts {
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
             let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
@@ -2114,8 +2125,13 @@ impl Client {
             });
             socket.send(&msg_out).await?;
 
+            let msg_timeout = if candidate_uuid.is_some() {
+                CANDIDATE_RELAY_TIMEOUTS_MS[i - 1]
+            } else {
+                CONNECT_TIMEOUT
+            };
             if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
+                crate::get_next_nonkeyexchange_msg(&mut socket, Some(msg_timeout)).await
             {
                 if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
                     if !rs.refuse_reason.is_empty() {
@@ -4318,7 +4334,7 @@ pub fn start_video_thread<F, T>(
     session: Session<T>,
     display: usize,
     video_receiver: mpsc::Receiver<MediaData>,
-    video_queue: Arc<RwLock<ArrayQueue<(std::time::Instant, VideoFrame)>>>,
+    video_queue: Arc<RwLock<ArrayQueue<VideoFrame>>>,
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
@@ -4343,22 +4359,21 @@ pub fn start_video_thread<F, T>(
         let mut skip_beginning = 0;
         #[cfg(all(target_os = "android", feature = "hwcodec"))]
         let mut active_surface = None;
-        let mut skipped_renders = 0usize;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
                     MediaData::VideoFrame(_) | MediaData::VideoQueue => {
-                        let (queue_wait, vf) = match data {
+                        let vf = match data {
                             MediaData::VideoFrame(vf) => {
                                 *discard_queue.write().unwrap() = false;
-                                (None, *vf)
+                                *vf
                             }
                             MediaData::VideoQueue => {
-                                if let Some((enqueued_at, vf)) = video_queue.read().unwrap().pop() {
+                                if let Some(vf) = video_queue.read().unwrap().pop() {
                                     if discard_queue.read().unwrap().clone() {
                                         continue;
                                     }
-                                    (Some(enqueued_at.elapsed()), vf)
+                                    vf
                                 } else {
                                     continue;
                                 }
@@ -4432,33 +4447,14 @@ pub fn start_video_thread<F, T>(
                                     #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
                                     let render_count = 1usize;
                                     let decode_state = (format, handler.decoder.uses_hardware_decoding());
-                                    #[cfg(all(target_os = "android", feature = "hwcodec"))]
-                                    let allow_skip = queue_wait.is_some() && active_surface.is_none();
-                                    #[cfg(not(all(target_os = "android", feature = "hwcodec")))]
-                                    let allow_skip = queue_wait.is_some();
-                                    let skip_render = if allow_skip {
-                                        let queued = video_queue.read().unwrap().len();
-                                        should_skip_stale_render(
-                                            queued,
-                                            queue_wait.unwrap_or(Duration::ZERO),
-                                            skipped_renders,
-                                        )
-                                    } else {
-                                        false
-                                    };
-                                    if skip_render {
-                                        skipped_renders += 1;
-                                    } else {
-                                        skipped_renders = 0;
-                                        for _ in 0..render_count {
-                                            video_callback(
-                                                display,
-                                                &mut handler.rgb,
-                                                handler.texture.texture,
-                                                pixelbuffer,
-                                                decode_state,
-                                            );
-                                        }
+                                    for _ in 0..render_count {
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                            decode_state,
+                                        );
                                     }
 
                                     // chroma
@@ -4567,17 +4563,6 @@ pub fn start_audio_thread() -> MediaSender {
         log::info!("Audio decoder loop exits");
     });
     audio_sender
-}
-
-const STALE_RENDER_QUEUE_THRESHOLD: usize = 3;
-const STALE_RENDER_MIN_AGE: Duration = Duration::from_millis(60);
-const MAX_CONSECUTIVE_SKIPPED_RENDERS: usize = 3;
-
-#[inline]
-fn should_skip_stale_render(queued: usize, queue_wait: Duration, skipped_in_a_row: usize) -> bool {
-    queued >= STALE_RENDER_QUEUE_THRESHOLD
-        && queue_wait >= STALE_RENDER_MIN_AGE
-        && skipped_in_a_row < MAX_CONSECUTIVE_SKIPPED_RENDERS
 }
 
 #[inline]
@@ -6107,6 +6092,19 @@ mod webrtc_race_tests {
         assert_eq!(got, "direct");
     }
 
+    #[tokio::test]
+    async fn relay_from_lan_fallback_waits_for_udp_p2p_kcp_retry() {
+        let got = race_transports_prefer_webrtc(
+            ok_after(50, "lan-fallback-relay"),
+            vec![ok_after(380, "udp-p2p")],
+            crate::relay_transport::DIRECT_WINDOW.as_millis() as u64,
+            |tag| *tag == "udp-p2p",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "udp-p2p");
+    }
+
     // ...but it is still committed once nothing direct can arrive.
     #[tokio::test]
     async fn relay_from_preferred_branch_committed_when_fallback_fails() {
@@ -6408,24 +6406,5 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
-    }
-
-    #[test]
-    fn stale_render_ignores_fresh_kcp_bursts_and_drains_aged_backlog() {
-        // Fresh KCP retransmit bursts (3-5 frames arriving together, queue_wait < 60ms)
-        // must never skip rendering so FPS stays full under Wi-Fi packet loss.
-        assert!(!should_skip_stale_render(4, Duration::from_millis(2), 0));
-        assert!(!should_skip_stale_render(6, Duration::from_millis(25), 0));
-        assert!(!should_skip_stale_render(2, Duration::from_millis(120), 0));
-
-        // Aged backlog (>= 3 queued AND frame waited >= 60ms) skips redundant renders
-        // to eliminate 100-1000ms queue lag, capped at MAX_CONSECUTIVE_SKIPPED_RENDERS.
-        assert!(should_skip_stale_render(3, Duration::from_millis(60), 0));
-        assert!(should_skip_stale_render(8, Duration::from_millis(150), 2));
-        assert!(!should_skip_stale_render(
-            8,
-            Duration::from_millis(150),
-            MAX_CONSECUTIVE_SKIPPED_RENDERS
-        ));
     }
 }

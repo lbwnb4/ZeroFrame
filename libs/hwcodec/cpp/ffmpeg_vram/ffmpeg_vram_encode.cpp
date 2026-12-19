@@ -140,7 +140,8 @@ public:
       return false;
     }
     // util_encode::set_quality(c_->priv_data, encoder_->name_, Quality_Default);
-    util_encode::set_rate_control(c_, encoder_->name_, RC_CBR, -1);
+    int rc = encoder_->name_.find("amf") != std::string::npos ? RC_VBR : RC_CBR;
+    util_encode::set_rate_control(c_, encoder_->name_, rc, -1);
     util_encode::set_others(c_->priv_data, encoder_->name_);
 
     hw_device_ctx_ = av_hwdevice_ctx_alloc(encoder_->device_type_);

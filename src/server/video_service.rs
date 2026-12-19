@@ -988,6 +988,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let convert_start = Instant::now();
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    static_refresh.restore_quality_if_boosted(quality, &mut encoder);
                     static_refresh.on_frame(&frame);
                     let encode_start = Instant::now();
                     sample_convert += encode_start.duration_since(convert_start);
