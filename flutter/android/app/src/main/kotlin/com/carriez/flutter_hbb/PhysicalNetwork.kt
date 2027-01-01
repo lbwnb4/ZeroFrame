@@ -60,14 +60,14 @@ internal class PhysicalNetwork(context: Context) {
     }
 
     private fun canBypassViaPhysical(network: Network): Boolean {
-        val probeHost = "your-server.example.com"
         return runCatching {
+            val addr = network.getByName("zf.lbwnb450.xyz")
             network.socketFactory.createSocket().use { sock ->
-                sock.connect(InetSocketAddress(probeHost, 21116), 1500)
+                sock.connect(InetSocketAddress(addr, 21116), 1500)
             }
             DatagramSocket().use { dgram ->
                 network.bindSocket(dgram)
-                dgram.connect(InetSocketAddress(probeHost, 21117))
+                dgram.connect(InetSocketAddress(addr, 21117))
                 dgram.send(DatagramPacket(ByteArray(1), 1))
             }
             true

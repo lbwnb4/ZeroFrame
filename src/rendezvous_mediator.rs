@@ -817,8 +817,10 @@ impl RendezvousMediator {
         );
 
         if LAN_OR_RELAY && !initiate && secure
-            && check_port(&relay_server, config::RELAY_PORT)
-                == crate::connection_policy::BUILTIN_RELAY_SERVER
+            && crate::connection_policy::is_builtin_relay_server(&check_port(
+                &relay_server,
+                config::RELAY_PORT,
+            ))
         {
             if let Some(slot) = UDP_PUNCHES.take() {
                 let server = server.clone();

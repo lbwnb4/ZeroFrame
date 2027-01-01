@@ -10,10 +10,15 @@ pub const LAN_OR_RELAY: bool = cfg!(any(target_os = "windows", target_os = "andr
 
 pub const PRODUCT_NAME: &str = "ZeroFrame";
 pub const PRODUCT_DISPLAY_NAME: &str = "零帧远控";
-pub const PRODUCT_VERSION: &str = "1.3.25";
+pub const PRODUCT_VERSION: &str = "1.3.26";
 pub const PRODUCT_PROTOCOL: &str = "remoteplay/1";
-pub const BUILTIN_RENDEZVOUS_SERVER: &str = "8.163.47.66:21116";
-pub const BUILTIN_RELAY_SERVER: &str = "8.163.47.66:21117";
+pub const BUILTIN_RENDEZVOUS_SERVER: &str = "zf.lbwnb450.xyz:21116";
+pub const BUILTIN_RELAY_SERVER: &str = "zf.lbwnb450.xyz:21117";
+const LEGACY_BUILTIN_RELAY_SERVER: &str = "8.163.47.66:21117";
+
+pub fn is_builtin_relay_server(relay: &str) -> bool {
+    relay == BUILTIN_RELAY_SERVER || relay == LEGACY_BUILTIN_RELAY_SERVER
+}
 pub const BUILTIN_DIRECTORY_PORT: u16 = 21114;
 pub const BUILTIN_SERVER_KEY: &str = "vVN5gUQgdlEzmYm81aHBT85NozvaUwKootRNXefr0t8=";
 pub const BUILTIN_API_SERVER: &str = "";
@@ -1549,4 +1554,24 @@ pub fn spawn_background_directory_heartbeat() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod domain_switch_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_relay_matches_domain_and_legacy_ip() {
+        assert!(is_builtin_relay_server("zf.lbwnb450.xyz:21117"));
+        assert!(is_builtin_relay_server("8.163.47.66:21117"));
+        assert!(!is_builtin_relay_server("1.2.3.4:21117"));
+    }
+
+    #[test]
+    fn directory_server_addr_supports_domain_rendezvous() {
+        assert_eq!(
+            directory_server_addr(BUILTIN_RENDEZVOUS_SERVER).as_deref(),
+            Some("zf.lbwnb450.xyz:21114")
+        );
+    }
 }

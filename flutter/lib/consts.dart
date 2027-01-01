@@ -40,14 +40,8 @@ const String kPeerPlatformMacOS = "Mac OS";
 const String kPeerPlatformAndroid = "Android";
 const String kPeerPlatformIOS = "iOS";
 const String kPeerPlatformWebDesktop = "WebDesktop";
-const String kBuiltinRendezvousServer = String.fromEnvironment(
-  'ZEROFRAME_RENDEZVOUS_SERVER',
-  defaultValue: 'your-server.example.com:21116',
-);
-const String kBuiltinDirectoryServer = String.fromEnvironment(
-  'ZEROFRAME_DIRECTORY_SERVER',
-  defaultValue: 'http://your-server.example.com',
-);
+const String kBuiltinRendezvousServer = "zf.lbwnb450.xyz:21116";
+const String kBuiltinDirectoryServer = "http://zf.lbwnb450.xyz";
 const String kProductDisplayName = '零帧远控';
 const String kOptionRemotePlayAccount = "remoteplay-account";
 const String kOptionRemotePlayAccountToken = "remoteplay-account-token";

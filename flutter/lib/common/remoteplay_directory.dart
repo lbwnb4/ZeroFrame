@@ -192,13 +192,9 @@ class WatchdogAlertsPollResult {
 class RemotePlayDirectoryClient {
   static const Duration _timeout = Duration(seconds: 5);
 
-  static const String _primaryBaseUrl = String.fromEnvironment(
-    'ZEROFRAME_DIRECTORY_API',
-    defaultValue: 'http://your-server.example.com:21114',
-  );
   static const List<String> _baseUrls = [
-    _primaryBaseUrl,
-    kBuiltinDirectoryServer,
+    'http://zf.lbwnb450.xyz:21114',
+    'http://zf.lbwnb450.xyz',
   ];
   static String _activeBaseUrl = _baseUrls.first;
   static String get activeBaseUrl => _activeBaseUrl;

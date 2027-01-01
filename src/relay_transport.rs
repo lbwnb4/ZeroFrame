@@ -91,7 +91,7 @@ pub async fn connect(
     timeout: u64,
 ) -> ResultType<(Stream, &'static str)> {
     if crate::connection_policy::LAN_OR_RELAY
-        && relay == crate::connection_policy::BUILTIN_RELAY_SERVER
+        && crate::connection_policy::is_builtin_relay_server(&relay)
         && prefer_udp_relay()
     {
         let budget = UDP_TIMEOUT;
